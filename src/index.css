@@ -1,0 +1,117 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow Condensed", sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #0e0b08;
+    font-family: var(--font-sans);
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+}
+
+/* Realistic drone optical camera grading (slightly muted sensor latitude, crisp contrast) */
+.fpv-optics-grade {
+  filter: contrast(1.09) saturate(0.76) brightness(0.99);
+}
+
+/* Authentic white-hot FLIR thermal camera grade */
+.thermal-grade {
+  filter: grayscale(1) contrast(1.62) brightness(1.06);
+}
+
+/* Subtle analog/digital compression scanlines for first-person drone feed */
+.drone-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.03) 0px,
+    rgba(255, 255, 255, 0.03) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+/* Subtle wide-angle optical vignette matching FPV camera lens barrels */
+.fpv-vignette {
+  background: radial-gradient(
+    ellipse at center,
+    transparent 58%,
+    rgba(6, 6, 5, 0.42) 86%,
+    rgba(4, 4, 3, 0.78) 100%
+  );
+}
+
+@keyframes staticNoiseShift {
+  0% {
+    background-position: 0 0;
+  }
+  20% {
+    background-position: 24px -18px;
+  }
+  40% {
+    background-position: -36px 26px;
+  }
+  60% {
+    background-position: 14px 32px;
+  }
+  80% {
+    background-position: -20px -12px;
+  }
+  100% {
+    background-position: 0 0;
+  }
+}
+
+.signal-static {
+  background-image: repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.16) 0px,
+      rgba(0, 0, 0, 0.24) 2px,
+      rgba(200, 200, 195, 0.09) 4px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.09) 0px,
+      transparent 3px,
+      rgba(0, 0, 0, 0.18) 6px
+    );
+  animation: staticNoiseShift 0.18s steps(2) infinite;
+}
+
+@keyframes rollingBar {
+  0% {
+    transform: translateY(-10vh);
+  }
+  100% {
+    transform: translateY(110vh);
+  }
+}
+
+.analog-roll-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 9vh;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    rgba(255, 255, 255, 0.065),
+    rgba(0, 0, 0, 0.12),
+    transparent
+  );
+  animation: rollingBar 3.6s linear infinite;
+}

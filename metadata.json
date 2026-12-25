@@ -1,0 +1,6 @@
+{
+  "name": "Sand & Signal",
+  "description": "Prologue to a 3D story of two Moroccan brothers: Tariq defending the Southern Wall by drone and Youssef locked out of cybersecurity work.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
