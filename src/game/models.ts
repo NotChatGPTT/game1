@@ -1191,3 +1191,146 @@ export function createOutpostStructures(
     bunkerOrigin,
   };
 }
+
+export interface MotorcycleRig {
+  group: THREE.Group;     // yaw + world position (nose faces -Z)
+  leanPivot: THREE.Group; // visual lean roll into turns
+  frontFork: THREE.Group; // handlebar + front wheel steer pivot
+  frontWheel: THREE.Mesh;
+  rearWheel: THREE.Mesh;
+}
+
+/** Minimal gritty matte street/dual-sport motorcycle for Downtown Fes (nose points -Z) */
+export function createMotorcycle(): MotorcycleRig {
+  const group = new THREE.Group();
+  const leanPivot = new THREE.Group();
+  group.add(leanPivot);
+
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: 0x1e2022,
+    roughness: 0.62,
+    metalness: 0.55,
+    envMapIntensity: 0.25,
+  });
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: 0x5c241d, // muted gritty Moroccan crimson-rust tank
+    roughness: 0.5,
+    metalness: 0.25,
+    envMapIntensity: 0.28,
+  });
+  const tireMat = new THREE.MeshStandardMaterial({
+    color: 0x121314,
+    roughness: 0.94,
+    metalness: 0.0,
+    envMapIntensity: 0.1,
+  });
+  const metalMat = new THREE.MeshStandardMaterial({
+    color: 0x5a5d60,
+    roughness: 0.38,
+    metalness: 0.78,
+    envMapIntensity: 0.35,
+  });
+  const seatMat = new THREE.MeshStandardMaterial({
+    color: 0x181715,
+    roughness: 0.92,
+    metalness: 0.0,
+    envMapIntensity: 0.1,
+  });
+
+  // Tire helper (cylinder aligned with X axis so rolling rotates around X)
+  const makeWheel = (radius: number, width: number) => {
+    const geo = new THREE.CylinderGeometry(radius, radius, width, 18);
+    geo.rotateZ(Math.PI / 2);
+    const wheel = new THREE.Mesh(geo, tireMat);
+    const rim = new THREE.Mesh(
+      (() => {
+        const g = new THREE.CylinderGeometry(radius * 0.56, radius * 0.56, width + 0.015, 10);
+        g.rotateZ(Math.PI / 2);
+        return g;
+      })(),
+      metalMat
+    );
+    wheel.add(rim);
+    return wheel;
+  };
+
+  const rearWheel = makeWheel(0.32, 0.16);
+  rearWheel.position.set(0, 0.32, 0.72);
+  leanPivot.add(rearWheel);
+
+  // Chassis / engine block / swingarm
+  const engine = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.36, 0.56), frameMat);
+  engine.position.set(0, 0.44, 0.02);
+  leanPivot.add(engine);
+
+  const swingarm = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.08, 0.62), metalMat);
+  swingarm.position.set(0, 0.34, 0.45);
+  leanPivot.add(swingarm);
+
+  // Exhaust pipe (right side)
+  const exhaustGeo = new THREE.CylinderGeometry(0.045, 0.055, 0.78, 8);
+  exhaustGeo.rotateX(Math.PI / 2);
+  const exhaust = new THREE.Mesh(exhaustGeo, metalMat);
+  exhaust.position.set(0.22, 0.4, 0.48);
+  exhaust.rotation.x = -0.14;
+  leanPivot.add(exhaust);
+
+  // Fuel tank & seat & tail fairing
+  const tank = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.24, 0.58), bodyMat);
+  tank.position.set(0, 0.80, -0.18);
+  tank.rotation.x = -0.12;
+  leanPivot.add(tank);
+
+  const seat = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.11, 0.66), seatMat);
+  seat.position.set(0, 0.73, 0.34);
+  seat.rotation.x = 0.08;
+  leanPivot.add(seat);
+
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.12, 0.42), bodyMat);
+  tail.position.set(0, 0.78, 0.76);
+  tail.rotation.x = 0.22;
+  leanPivot.add(tail);
+
+  // Taillight
+  const tailLight = new THREE.Mesh(
+    new THREE.BoxGeometry(0.14, 0.06, 0.04),
+    new THREE.MeshBasicMaterial({ color: 0xc93529 })
+  );
+  tailLight.position.set(0, 0.82, 0.97);
+  leanPivot.add(tailLight);
+
+  // Pivoting front steering assembly (fork + handlebars + headlight + front wheel)
+  const frontFork = new THREE.Group();
+  frontFork.position.set(0, 0.82, -0.46);
+  leanPivot.add(frontFork);
+
+  for (const s of [-1, 1]) {
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.022, 0.64, 8), metalMat);
+    leg.position.set(s * 0.11, -0.26, -0.14);
+    leg.rotation.x = -0.34;
+    frontFork.add(leg);
+  }
+
+  const handlebar = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.76, 8), frameMat);
+  handlebar.rotation.z = Math.PI / 2;
+  handlebar.position.set(0, 0.14, 0.04);
+  frontFork.add(handlebar);
+
+  const headHousing = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 0.16), frameMat);
+  headHousing.position.set(0, 0.02, -0.14);
+  frontFork.add(headHousing);
+
+  const headlight = new THREE.Mesh(
+    new THREE.BoxGeometry(0.13, 0.09, 0.03),
+    new THREE.MeshBasicMaterial({ color: 0xe8dfca })
+  );
+  headlight.position.set(0, 0.02, -0.22);
+  frontFork.add(headlight);
+
+  const frontWheel = makeWheel(0.32, 0.13);
+  frontWheel.position.set(0, -0.50, -0.26);
+  frontFork.add(frontWheel);
+
+  return { group, leanPivot, frontFork, frontWheel, rearWheel };
+}
+

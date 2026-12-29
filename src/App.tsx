@@ -112,9 +112,18 @@ export default function App() {
                   {initError}
                 </div>
               ) : !hud.mapLoaded ? (
-                <div className="flex min-h-[44px] items-center gap-3 border border-white/20 bg-[#0b0c0d]/85 px-6 py-2.5 font-mono text-xs tracking-[0.14em] text-[#d5d7da]">
-                  <span>LOADING SECTOR MAP...</span>
-                </div>
+                <>
+                  <div className="flex min-h-[44px] items-center gap-3 border border-white/20 bg-[#0b0c0d]/85 px-6 py-2.5 font-mono text-xs tracking-[0.14em] text-[#d5d7da]">
+                    <span>LOADING SECTOR MAP...</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.skipToAct1()}
+                    className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                  >
+                    Skip to Act 1
+                  </button>
+                </>
               ) : (
                 <>
                   <button
@@ -130,6 +139,13 @@ export default function App() {
                     className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
                   >
                     Skip to Drone Feed
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.skipToAct1()}
+                    className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                  >
+                    Skip to Act 1
                   </button>
                 </>
               )}
@@ -797,6 +813,123 @@ export default function App() {
               >
                 Title
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Act 1 — Downtown Fes Exploration HUD (simple walking mode) */}
+      {hud.phase === 'act1_fes' && (
+        <div
+          className="pointer-events-none absolute inset-0 font-mono text-[#ecebe6]"
+          style={{ textShadow: '0 1px 2px rgba(0,0,0,0.9)' }}
+        >
+          <div className="flex items-start justify-between px-5 pt-4 md:px-7 md:pt-5">
+            <div className="space-y-0.5">
+              <div className="text-[10px] tracking-[0.16em] text-[#c4c6c8]">
+                ACT 1 · DOWNTOWN FES
+              </div>
+              <div className="font-sans text-sm font-medium text-[#ecebe6]">
+                Ville Nouvelle — Place Florence
+              </div>
+            </div>
+
+            <div className="pointer-events-auto flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleAct1TopView()}
+                className={`min-h-[34px] cursor-pointer whitespace-nowrap border px-3.5 text-[11px] tracking-[0.1em] transition-colors ${
+                  hud.act1TopView
+                    ? 'border-white bg-white font-semibold text-[#0b0c0d]'
+                    : 'border-white/20 bg-[#0b0c0d]/70 text-[#e0e1e2] hover:border-white/60 hover:text-white'
+                }`}
+              >
+                {hud.act1TopView ? 'WALK (T)' : 'TOP VIEW (T)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleMute()}
+                aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
+                className="flex min-h-[34px] min-w-[34px] cursor-pointer items-center justify-center border border-white/20 bg-[#0b0c0d]/70 text-white/85 transition-colors hover:border-white/50 hover:text-white"
+              >
+                {hud.muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.returnToTitle()}
+                className="min-h-[34px] cursor-pointer whitespace-nowrap border border-white/20 bg-[#0b0c0d]/70 px-3.5 text-[11px] tracking-[0.1em] text-[#e0e1e2] transition-colors hover:border-white/60 hover:text-white"
+              >
+                TITLE
+              </button>
+            </div>
+          </div>
+
+          {hud.act1Loading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/75">
+              <div className="border border-white/20 bg-[#0b0c0d]/92 px-6 py-3 text-xs tracking-[0.16em] text-[#e7e6e1]">
+                LOADING DOWNTOWN FES...
+              </div>
+            </div>
+          )}
+
+          {hud.act1Error && !hud.act1Loading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/75 px-4">
+              <div className="pointer-events-auto max-w-md border border-red-400/40 bg-[#1a0d0d]/95 p-5 text-sm text-red-200">
+                <div>{hud.act1Error}</div>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.returnToTitle()}
+                  className="mt-4 cursor-pointer border border-white/30 px-4 py-1.5 text-xs text-white hover:border-white"
+                >
+                  Back to Title
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!hud.act1Loading && !hud.act1Error && !hud.act1TopView && !hud.onMotorcycle && (
+            <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+              <div className="h-1 w-1 rounded-full bg-white/70" />
+            </div>
+          )}
+
+          {/* Mount motorcycle prompt */}
+          {!hud.act1Loading && !hud.act1Error && !hud.act1TopView && hud.nearMotorcycle && !hud.onMotorcycle && (
+            <div className="pointer-events-auto absolute inset-x-0 bottom-20 flex justify-center px-4 font-sans">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleMotorcycle()}
+                className="min-h-[42px] cursor-pointer whitespace-nowrap border border-white/85 bg-[#0b0c0d]/92 px-6 py-2 text-sm font-semibold text-white transition-colors hover:bg-white hover:text-[#0b0c0d]"
+              >
+                [F] Ride Motorcycle
+              </button>
+            </div>
+          )}
+
+          {/* Bottom strip: speedometer when riding + control hints */}
+          <div className="absolute inset-x-0 bottom-4 flex items-end justify-between gap-4 px-5 md:px-7">
+            {hud.onMotorcycle && !hud.act1TopView ? (
+              <div className="min-w-[110px] border border-white/20 bg-[#0b0c0d]/82 px-3.5 py-2 tabular-nums">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-2xl font-semibold leading-none text-white">
+                    {hud.bikeSpeedKmh}
+                  </span>
+                  <span className="text-[10px] tracking-[0.12em] text-[#a6a9ad]">
+                    KM/H
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div />
+            )}
+
+            <div className="bg-[#0b0c0d]/72 px-4 py-1.5 text-[10px] tracking-[0.1em] text-[#d0d2d4]">
+              {hud.act1TopView
+                ? 'WASD pan · Wheel / Q / E zoom · T return'
+                : hud.onMotorcycle
+                  ? 'W/S throttle & brake · A/D steer · Shift boost · F dismount · T top view'
+                  : hud.pointerLocked
+                    ? 'WASD move · Shift sprint · Space jump · C crouch · F ride bike · T top view'
+                    : 'Click to look · WASD move · Shift sprint · F ride bike · T top view'}
             </div>
           </div>
         </div>

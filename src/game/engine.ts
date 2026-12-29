@@ -12,15 +12,18 @@ import {
   createDeskGearProps,
   createFirstPersonRifle,
   createHostileSoldier,
+  createMotorcycle,
   createOutpostStructures,
   createTechnicalTruck,
   DeskGearProps,
   DroneRig,
+  MotorcycleRig,
   OutpostRig,
   RifleViewModel,
   SoldierRig,
   TechnicalRig,
 } from './models';
+import { FES_BOUNDS, FES_BUILDING_POLYS, FES_SPAWN } from './fesBuildings';
 import { groundHeightAt, groundNormalAt } from './terrain';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
 import { GamePhase, HudSnapshot, TargetProjection, WaypointProjection } from './types';
@@ -94,9 +97,9 @@ const TacticalOpticsShader = {
 
       // Gritty Modern Warfare bleach-bypass desaturation & cool-slate shadow split
       float lum = dot(col, vec3(0.299, 0.587, 0.114));
-      col = mix(vec3(lum), col, 0.64);
-      col = mix(col * vec3(0.94, 0.96, 1.0), col * vec3(1.02, 1.0, 0.96), smoothstep(0.22, 0.78, lum));
-      col = clamp((col - 0.5) * 1.12 + 0.49, 0.0, 1.0);
+      col = mix(vec3(lum), col, 0.68);
+      col = mix(col * vec3(0.95, 0.97, 1.0), col * vec3(1.02, 1.0, 0.96), smoothstep(0.10, 0.55, lum));
+      col = clamp((col - 0.18) * 1.08 + 0.18, 0.0, 1.0);
 
       // Optional white-hot FLIR thermal mode
       if (uThermal > 0.01) {
@@ -218,6 +221,7 @@ const _normalArr: [number, number, number] = [0, 1, 0];
 const MAX_PARTICLES = 180;
 const INITIAL_AMMO = 3;
 const MAP_GLB_URL = '/src/assets/map.glb';
+const FES_GLB_URL = new URL('../assets/downtown_fes.glb', import.meta.url).href;
 
 // World bounds for the custom map.glb (Berm runs North–South at X ≈ 54..60, Outpost East +X, Desert West -X)
 const MAP_MIN_DRONE_X = -102;
@@ -241,6 +245,7 @@ export class SandAndSignalEngine {
   private sound: SoundEngine;
 
   private sunLight: THREE.DirectionalLight;
+  private rimLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private blastLight: THREE.PointLight;
   private blastLightPower = 0;
@@ -263,6 +268,24 @@ export class SandAndSignalEngine {
   // Fallback procedural outpost (only mounted if map.glb fails to load)
   private fallbackTerrain: THREE.Mesh | null = null;
   private fallbackOutpost: OutpostRig | null = null;
+
+  // Act 1 — Downtown Fes (Ville Nouvelle) exploration map
+  private fesMapRoot: THREE.Group | null = null;
+  private fesLoaded = false;
+  private fesLoading = false;
+  private fesError: string | null = null;
+  private fesTopView = false;
+  private fesTopPos = new THREE.Vector3(0, 820, -90);
+  // Act 1 motorcycle state
+  private bike: MotorcycleRig | null = null;
+  private bikePos = new THREE.Vector3(2.8, 0, -2.2);
+  private bikeYaw = -0.58;
+  private bikeSpeed = 0;
+  private bikeSteer = 0;
+  private bikeLean = 0;
+  private onMotorcycle = false;
+  private nearMotorcycle = false;
+  private bikeChaseCamPos = new THREE.Vector3();
 
   // Dynamic map accents (flag, beacons, shelter emergency glow)
   private mapAccentsGroup: THREE.Group | null = null;
@@ -412,7 +435,7 @@ export class SandAndSignalEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.96;
+    this.renderer.toneMappingExposure = 0.85;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     );
@@ -426,7 +449,7 @@ export class SandAndSignalEngine {
     this.scene.fog = this.fog;
     this.scene.background = new THREE.Color(0x8e8980);
 
-    this.camera = new THREE.PerspectiveCamera(72, width / height, 0.08, 1100);
+    this.camera = new THREE.PerspectiveCamera(72, width / height, 0.08, 2400);
     this.camera.rotation.order = 'YXZ';
     this.camera.position.set(106, 28, 48);
     this.scene.add(this.camera);
@@ -449,10 +472,10 @@ export class SandAndSignalEngine {
     this.sound = new SoundEngine();
 
     // Harsh gritty overcast dusk warfare lighting (low directional sun from West-Southwest raking the dunes & Berm)
-    this.hemiLight = new THREE.HemisphereLight(0x7c8a96, 0x3b352c, 0.78);
+    this.hemiLight = new THREE.HemisphereLight(0x7c8a96, 0x3b352c, 0.58);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xe6ddd0, 2.35);
+    this.sunLight = new THREE.DirectionalLight(0xe6ddd0, 1.65);
     this.sunLight.position.set(-135, 68, 95);
     if (!this.isSoftwareGl) {
       this.sunLight.castShadow = true;
@@ -468,9 +491,9 @@ export class SandAndSignalEngine {
     }
     this.scene.add(this.sunLight);
 
-    const rimLight = new THREE.DirectionalLight(0x748594, 0.48);
-    rimLight.position.set(125, 42, -105);
-    this.scene.add(rimLight);
+    this.rimLight = new THREE.DirectionalLight(0x748594, 0.30);
+    this.rimLight.position.set(125, 42, -105);
+    this.scene.add(this.rimLight);
 
     // Dynamic transient blast light illuminating desert dunes & wrecks on impact
     this.blastLight = new THREE.PointLight(0xff8f3d, 0, 120, 1.35);
@@ -490,9 +513,9 @@ export class SandAndSignalEngine {
       this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(width, height),
-        0.44,
-        0.36,
-        0.82
+        0.14,
+        0.28,
+        1.15
       );
       this.composer.addPass(this.bloomPass);
       this.opticsPass = new ShaderPass(TacticalOpticsShader);
@@ -834,6 +857,10 @@ export class SandAndSignalEngine {
         this.buildBuildingColliders();
         this.spawnConvoy();
 
+        if (this.phase === 'act1_fes') {
+          this.setPrologueSceneVisible(false);
+        }
+
         if (!this.isSoftwareGl) {
           this.renderer.compile(this.scene, this.camera);
         }
@@ -849,6 +876,9 @@ export class SandAndSignalEngine {
         this.mapError = 'Using fallback terrain';
         this.buildFallbackScene();
         this.spawnConvoy();
+        if (this.phase === 'act1_fes') {
+          this.setPrologueSceneVisible(false);
+        }
         this.mapLoaded = true;
         this.emitHud();
       }
@@ -1114,7 +1144,7 @@ export class SandAndSignalEngine {
   }
 
   private buildSkyDome(): THREE.Mesh {
-    const geo = new THREE.SphereGeometry(620, 32, 20);
+    const geo = new THREE.SphereGeometry(1650, 32, 20);
     this.skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -1147,8 +1177,8 @@ export class SandAndSignalEngine {
           vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.24, h));
           col = mix(col, uTop, smoothstep(0.18, 0.85, h));
           float sunDot = max(dot(normalize(vWorldDir), uSunDir), 0.0);
-          col += uSunColor * pow(sunDot, 22.0) * 0.42;
-          col += uSunColor * pow(sunDot, 180.0) * 0.85;
+          col += uSunColor * pow(sunDot, 22.0) * 0.14;
+          col += uSunColor * pow(sunDot, 180.0) * 0.30;
           vec3 irCol = vec3(mix(0.2, 0.06, h));
           col = mix(col, irCol, uThermal);
           gl_FragColor = vec4(col, 1.0);
@@ -1368,7 +1398,294 @@ export class SandAndSignalEngine {
   skipToDrone() {
     if (!this.mapLoaded) return;
     this.sound.unlock();
+    this.setPrologueSceneVisible(true);
+    if (this.fesMapRoot) this.fesMapRoot.visible = false;
     this.beginDronePlay();
+  }
+
+  skipToAct1() {
+    this.sound.unlock();
+    this.clearDynamicActors();
+    this.thermal = false;
+    this.hasGear = false;
+    this.reloading = false;
+    this.adsHeld = false;
+    this.adsToggle = false;
+    this.adsBlend = 0;
+    this.interactPrompt = '';
+    this.crouching = false;
+    this.eyeOffset = 1.66;
+    this.playerJumpY = 0;
+    this.playerVelY = 0;
+    this.playerGrounded = true;
+    this.leanOffset = 0;
+    this.leanRoll = 0;
+    this.peekUpOffset = 0;
+    this.damageFlash = 0;
+    this.flashExposure = 0;
+    this.walkBob = 0;
+    this.stepTimer = 0.08;
+    if (this.rifleVm) this.rifleVm.group.visible = false;
+    if (this.rifleLight) this.rifleLight.intensity = 0;
+    if (this.deskProps) this.deskProps.group.visible = false;
+    this.drone.group.visible = false;
+
+    this.setPrologueSceneVisible(false);
+
+    // Balanced overcast late-afternoon lighting for Downtown Fes (prevents bright plaster washout)
+    this.renderer.toneMappingExposure = 0.78;
+    this.skyMat.uniforms.uThermal.value = 0;
+    this.skyMat.uniforms.uTop.value.setHex(0x28333e);
+    this.skyMat.uniforms.uMid.value.setHex(0x4c545b);
+    this.skyMat.uniforms.uHorizon.value.setHex(0x74787a);
+    this.skyMat.uniforms.uSunColor.value.setHex(0xd4c7b4);
+    this.fog.color.setHex(0x74787a);
+    this.fog.density = 0.00085;
+    this.scene.background = new THREE.Color(0x74787a);
+    this.hemiLight.intensity = 0.45;
+    this.sunLight.intensity = 1.25;
+    this.sunLight.color.setHex(0xe2d4bf);
+    this.sunLight.position.set(-140, 180, 110);
+    this.rimLight.intensity = 0.22;
+    if (this.bloomPass) {
+      this.bloomPass.strength = 0.04;
+      this.bloomPass.threshold = 1.6;
+    }
+
+    // Spawn at real Place Florence intersection looking down the main boulevard
+    this.fesTopView = false;
+    this.fesTopPos.set(0, 820, -90);
+    this.playerPos.set(FES_SPAWN[0], 1.66, FES_SPAWN[1]);
+    this.playerYaw = -0.58;
+    this.playerPitch = 0.02;
+    this.camera.position.copy(this.playerPos);
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
+    this.camera.fov = 66;
+    this.camera.updateProjectionMatrix();
+
+    // Ensure motorcycle exists & parks clearly near spawn
+    if (!this.bike) {
+      this.bike = createMotorcycle();
+      this.scene.add(this.bike.group);
+    }
+    const [bx, bz] = this.resolveFesPolygonCollisions(FES_SPAWN[0] + 2.8, FES_SPAWN[1] - 2.2, 1.3);
+    this.bikePos.set(bx, 0, bz);
+    this.bikeYaw = -0.58;
+    this.bikeSpeed = 0;
+    this.bikeSteer = 0;
+    this.bikeLean = 0;
+    this.onMotorcycle = false;
+    this.nearMotorcycle = false;
+    this.bike.group.position.copy(this.bikePos);
+    this.bike.group.rotation.y = this.bikeYaw;
+    this.bike.leanPivot.rotation.z = 0;
+    this.bike.frontFork.rotation.y = 0;
+    this.bike.group.visible = true;
+
+    this.setSubtitle('', '', 0);
+    this.setPhase('act1_fes');
+
+    if (this.fesLoaded && this.fesMapRoot) {
+      this.fesMapRoot.visible = true;
+      this.requestPointerLock();
+    } else if (!this.fesLoading) {
+      this.loadFesMap();
+    }
+  }
+
+  toggleAct1TopView() {
+    if (this.phase !== 'act1_fes') return;
+    this.fesTopView = !this.fesTopView;
+    if (this.fesTopView) {
+      this.fog.density = 0.00018;
+      this.fesTopPos.x = THREE.MathUtils.clamp(this.playerPos.x, FES_BOUNDS.minX, FES_BOUNDS.maxX);
+      this.fesTopPos.z = THREE.MathUtils.clamp(this.playerPos.z, FES_BOUNDS.minZ, FES_BOUNDS.maxZ);
+      this.fesTopPos.y = Math.max(this.fesTopPos.y, 680);
+      if (document.pointerLockElement === this.renderer.domElement) {
+        try {
+          document.exitPointerLock();
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      this.fog.density = 0.00085;
+      this.camera.fov = 66;
+      this.camera.updateProjectionMatrix();
+    }
+    this.emitHud();
+  }
+
+  toggleMotorcycle() {
+    if (this.phase !== 'act1_fes' || !this.bike || this.fesTopView) return;
+    if (this.onMotorcycle) {
+      // Dismount to left side of bike, pushed out of nearby buildings
+      this.onMotorcycle = false;
+      const rightX = Math.cos(this.bikeYaw);
+      const rightZ = -Math.sin(this.bikeYaw);
+      const [dx, dz] = this.resolveFesPolygonCollisions(
+        this.bikePos.x - rightX * 1.45,
+        this.bikePos.z - rightZ * 1.45,
+        0.4
+      );
+      this.playerPos.set(dx, 1.66, dz);
+      this.playerYaw = this.bikeYaw;
+      this.playerPitch = 0.0;
+      this.playerGrounded = true;
+      this.playerJumpY = 0;
+      this.playerVelY = 0;
+      this.crouching = false;
+      this.camera.fov = 66;
+      this.camera.updateProjectionMatrix();
+      this.emitHud();
+    } else if (this.nearMotorcycle || Math.hypot(this.playerPos.x - this.bikePos.x, this.playerPos.z - this.bikePos.z) <= 4.5) {
+      this.onMotorcycle = true;
+      this.crouching = false;
+      this.playerGrounded = true;
+      this.playerJumpY = 0;
+      this.playerVelY = 0;
+      const fwdX = -Math.sin(this.bikeYaw);
+      const fwdZ = -Math.cos(this.bikeYaw);
+      this.bikeChaseCamPos.set(
+        this.bikePos.x - fwdX * 4.4,
+        2.3,
+        this.bikePos.z - fwdZ * 4.4
+      );
+      this.emitHud();
+    }
+  }
+
+  private setPrologueSceneVisible(visible: boolean) {
+    if (this.customMapRoot) this.customMapRoot.visible = visible;
+    if (this.mapAccentsGroup) this.mapAccentsGroup.visible = visible;
+    if (this.fallbackTerrain) this.fallbackTerrain.visible = visible;
+    if (this.fallbackOutpost) this.fallbackOutpost.group.visible = visible;
+    if (!visible) {
+      this.drone.group.visible = false;
+      this.technicals.forEach((t) => { t.rig.group.visible = false; });
+      this.soldiers.forEach((s) => { s.rig.group.visible = false; });
+    } else {
+      this.technicals.forEach((t) => { t.rig.group.visible = true; });
+      this.soldiers.forEach((s) => { s.rig.group.visible = true; });
+    }
+  }
+
+  private loadFesMap() {
+    this.fesLoading = true;
+    this.fesError = null;
+    this.emitHud();
+
+    const loader = new GLTFLoader();
+    loader.load(
+      FES_GLB_URL,
+      (gltf) => {
+        if (this.disposed) return;
+        const root = gltf.scene;
+        root.traverse((obj) => {
+          if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
+          const mesh = obj as THREE.Mesh;
+          const meshName = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
+          // Blockout GLB already stores true linear colors; keep env reflections subtle & matte
+          const tuneFesMat = (mat: THREE.Material) => {
+            if (!(mat instanceof THREE.MeshStandardMaterial)) return;
+            if (!mat.userData.fesCalibrated) {
+              mat.userData.fesCalibrated = true;
+              mat.envMapIntensity = 0.14;
+              mat.roughness = Math.max(mat.roughness, 0.92);
+              mat.needsUpdate = true;
+            }
+          };
+          if (Array.isArray(mesh.material)) {
+            mesh.material.forEach(tuneFesMat);
+          } else {
+            tuneFesMat(mesh.material);
+          }
+          mesh.receiveShadow = !this.isSoftwareGl;
+          mesh.castShadow = !this.isSoftwareGl && /Buildings_Blockout/i.test(meshName);
+        });
+
+        this.fesMapRoot = root;
+        this.fesMapRoot.visible = this.phase === 'act1_fes';
+        this.scene.add(root);
+        root.updateMatrixWorld(true);
+
+        if (!this.isSoftwareGl) {
+          this.renderer.compile(this.scene, this.camera);
+        }
+
+        this.fesLoaded = true;
+        this.fesLoading = false;
+        this.fesError = null;
+        this.emitHud();
+        if (this.phase === 'act1_fes' && !this.fesTopView) {
+          this.requestPointerLock();
+        }
+      },
+      undefined,
+      (err) => {
+        if (this.disposed) return;
+        console.error('Failed to load Downtown Fes map:', err);
+        this.fesLoading = false;
+        this.fesError = 'Unable to load Downtown Fes map.';
+        this.emitHud();
+      }
+    );
+  }
+
+  private resolveFesPolygonCollisions(x: number, z: number, radius: number): [number, number] {
+    let px = x;
+    let pz = z;
+    for (let i = 0; i < FES_BUILDING_POLYS.length; i++) {
+      const c = FES_BUILDING_POLYS[i];
+      if (px < c.b[0] - radius || px > c.b[2] + radius || pz < c.b[1] - radius || pz > c.b[3] + radius) {
+        continue;
+      }
+      const poly = c.p;
+      const n = poly.length;
+      let inside = false;
+      let bestDistSq = Infinity;
+      let bestCx = px;
+      let bestCz = pz;
+
+      for (let a = 0, b = n - 1; a < n; b = a++) {
+        const ax = poly[a][0], az = poly[a][1];
+        const bx = poly[b][0], bz = poly[b][1];
+        if (((az > pz) !== (bz > pz)) && (px < ((bx - ax) * (pz - az)) / (bz - az + 1e-12) + ax)) {
+          inside = !inside;
+        }
+        const dx = bx - ax;
+        const dz = bz - az;
+        const lenSq = dx * dx + dz * dz;
+        const t = lenSq > 1e-6 ? THREE.MathUtils.clamp(((px - ax) * dx + (pz - az) * dz) / lenSq, 0, 1) : 0;
+        const cx = ax + t * dx;
+        const cz = az + t * dz;
+        const ddx = px - cx;
+        const ddz = pz - cz;
+        const dSq = ddx * ddx + ddz * ddz;
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestCx = cx;
+          bestCz = cz;
+        }
+      }
+
+      if (inside) {
+        // Push outward past nearest building edge
+        const d = Math.sqrt(bestDistSq);
+        if (d > 1e-4) {
+          px = bestCx + ((bestCx - px) / d) * radius;
+          pz = bestCz + ((bestCz - pz) / d) * radius;
+        } else {
+          px = c.b[0] - radius;
+        }
+      } else if (bestDistSq < radius * radius && bestDistSq > 1e-8) {
+        const d = Math.sqrt(bestDistSq);
+        const push = radius - d;
+        px += ((px - bestCx) / d) * push;
+        pz += ((pz - bestCz) / d) * push;
+      }
+    }
+    return [px, pz];
   }
 
   beginDronePlay() {
@@ -1989,6 +2306,31 @@ export class SandAndSignalEngine {
   }
 
   returnToTitle() {
+    if (document.pointerLockElement === this.renderer.domElement) {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // ignore pointer lock restrictions
+      }
+    }
+    if (this.fesMapRoot) this.fesMapRoot.visible = false;
+    if (this.bike) this.bike.group.visible = false;
+    this.onMotorcycle = false;
+    this.nearMotorcycle = false;
+    this.bikeSpeed = 0;
+    this.setPrologueSceneVisible(true);
+    this.renderer.toneMappingExposure = 0.85;
+    this.skyMat.uniforms.uTop.value.setHex(0x3a4652);
+    this.skyMat.uniforms.uMid.value.setHex(0x6d706e);
+    this.skyMat.uniforms.uHorizon.value.setHex(0x9f998e);
+    this.skyMat.uniforms.uSunColor.value.setHex(0xeae2d6);
+    this.hemiLight.intensity = 0.58;
+    this.sunLight.position.set(-135, 68, 95);
+    this.rimLight.intensity = 0.30;
+    if (this.bloomPass) {
+      this.bloomPass.strength = 0.14;
+      this.bloomPass.threshold = 1.15;
+    }
     this.spawnConvoy();
     this.thermal = false;
     this.applyThermalVisuals();
@@ -2029,7 +2371,7 @@ export class SandAndSignalEngine {
       this.fog.color.setHex(0x8e8980);
       this.fog.density = 0.0038;
       this.scene.background = new THREE.Color(0x8e8980);
-      this.sunLight.intensity = 2.35;
+      this.sunLight.intensity = 1.65;
       this.sunLight.color.setHex(0xe6ddd0);
       this.technicals.forEach((t) => {
         t.rig.bodyMaterials.forEach((m, idx) => {
@@ -2089,6 +2431,25 @@ export class SandAndSignalEngine {
       } else if (code === 'KeyM') {
         this.toggleMute();
       }
+    } else if (this.phase === 'act1_fes') {
+      if (code === 'KeyF') {
+        e.preventDefault();
+        this.toggleMotorcycle();
+      } else if (code === 'KeyT') {
+        e.preventDefault();
+        this.toggleAct1TopView();
+      } else if (code === 'KeyC' && !this.fesTopView && !this.onMotorcycle) {
+        this.crouching = !this.crouching;
+      } else if (code === 'Space' && !this.fesTopView && !this.onMotorcycle) {
+        e.preventDefault();
+        if (this.playerGrounded) {
+          this.playerVelY = 7.2;
+          this.playerGrounded = false;
+          this.crouching = false;
+        }
+      } else if (code === 'KeyM') {
+        this.toggleMute();
+      }
     } else if (this.phase === 'intro_brother_a' || this.phase === 'intro_brother_b') {
       if (code === 'Space' || code === 'Enter') {
         e.preventDefault();
@@ -2107,7 +2468,7 @@ export class SandAndSignalEngine {
   };
 
   private onContextMenu = (e: MouseEvent) => {
-    if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+    if (this.phase === 'command_room' || this.phase === 'berm_combat' || this.phase === 'act1_fes') {
       e.preventDefault();
     }
   };
@@ -2123,7 +2484,7 @@ export class SandAndSignalEngine {
     this.pointerViewport.x = (this.pointerNdc.x + 1) * 0.5;
     this.pointerViewport.y = (1 - this.pointerNdc.y) * 0.5;
 
-    if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+    if (this.phase === 'command_room' || this.phase === 'berm_combat' || this.phase === 'act1_fes') {
       if (this.pointerLocked) {
         const sens = this.adsHeld || this.adsToggle ? 0.0016 : 0.0024;
         this.playerYaw -= e.movementX * sens;
@@ -2174,6 +2535,13 @@ export class SandAndSignalEngine {
           this.fireRifleShot();
         }
       }
+    } else if (this.phase === 'act1_fes' && e.button === 0) {
+      if (!this.pointerLocked) {
+        this.requestPointerLock();
+        this.draggingLook = true;
+        this.lastDragX = e.clientX;
+        this.lastDragY = e.clientY;
+      }
     }
   };
 
@@ -2185,8 +2553,11 @@ export class SandAndSignalEngine {
     }
   };
 
-  private onWheel = () => {
-    // Altitude is fixed on autonomous high-altitude loiter drone
+  private onWheel = (e: WheelEvent) => {
+    if (this.phase === 'act1_fes' && this.fesTopView) {
+      e.preventDefault();
+      this.fesTopPos.y = THREE.MathUtils.clamp(this.fesTopPos.y + e.deltaY * 0.55, 160, 1300);
+    }
   };
 
   private onResize = () => {
@@ -2278,6 +2649,34 @@ export class SandAndSignalEngine {
         this.subtitleText = '';
         this.subtitleSpeaker = '';
       }
+    }
+
+    if (this.phase === 'act1_fes') {
+      this.updateFesPlayer(dt);
+      this.sound.updateAmbience(false, 0, false, false, dt);
+
+      if (this.composer && this.opticsPass) {
+        const u = this.opticsPass.uniforms;
+        u.uTime.value = this.totalTime;
+        u.uDistort.value = 0.0;
+        u.uChroma.value = 0.0005;
+        u.uGrain.value = 0.015;
+        u.uThermal.value = 0.0;
+        u.uSignalLoss.value = 0.0;
+        u.uFlash.value = 0.0;
+        u.uVignette.value = 0.24;
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+
+      this.hudEmitAccum += dt;
+      if (this.hudEmitAccum >= 0.08 || this.isSoftwareGl) {
+        this.hudEmitAccum = 0;
+        this.emitHud();
+      }
+      this.scheduleNextFrame();
+      return;
     }
 
     this.updateOutpostAnimations(dt);
@@ -3329,11 +3728,16 @@ export class SandAndSignalEngine {
     }
   }
 
-  private resolveWallCollisions(x: number, z: number, radius: number): [number, number] {
+  private resolveWallCollisions(
+    x: number,
+    z: number,
+    radius: number,
+    boxes: WallBox[] = this.wallBoxes
+  ): [number, number] {
     let px = x;
     let pz = z;
-    for (let i = 0; i < this.wallBoxes.length; i++) {
-      const b = this.wallBoxes[i];
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
       const cx = THREE.MathUtils.clamp(px, b.minX, b.maxX);
       const cz = THREE.MathUtils.clamp(pz, b.minZ, b.maxZ);
       const dx = px - cx;
@@ -3360,6 +3764,202 @@ export class SandAndSignalEngine {
       }
     }
     return [px, pz];
+  }
+
+  private updateFesPlayer(dt: number) {
+    // Always coast parked motorcycle to a halt smoothly if not ridden
+    if (!this.onMotorcycle && this.bike && Math.abs(this.bikeSpeed) > 0.05) {
+      this.bikeSpeed = THREE.MathUtils.damp(this.bikeSpeed, 0, 3.2, dt);
+      const bfx = -Math.sin(this.bikeYaw);
+      const bfz = -Math.cos(this.bikeYaw);
+      const [bx, bz] = this.resolveFesPolygonCollisions(
+        this.bikePos.x + bfx * this.bikeSpeed * dt,
+        this.bikePos.z + bfz * this.bikeSpeed * dt,
+        0.95
+      );
+      this.bikePos.x = THREE.MathUtils.clamp(bx, FES_BOUNDS.minX, FES_BOUNDS.maxX);
+      this.bikePos.z = THREE.MathUtils.clamp(bz, FES_BOUNDS.minZ, FES_BOUNDS.maxZ);
+      this.bike.group.position.copy(this.bikePos);
+      this.bike.frontWheel.rotation.x -= (this.bikeSpeed / 0.32) * dt;
+      this.bike.rearWheel.rotation.x -= (this.bikeSpeed / 0.32) * dt;
+      this.bikeLean = THREE.MathUtils.damp(this.bikeLean, 0, 6, dt);
+      this.bikeSteer = THREE.MathUtils.damp(this.bikeSteer, 0, 8, dt);
+      this.bike.leanPivot.rotation.z = this.bikeLean;
+      this.bike.frontFork.rotation.y = this.bikeSteer;
+    }
+
+    if (this.fesTopView) {
+      // North-up Google Maps style overhead camera matching screenshot orientation (-Z = North, +X = East)
+      const panSpeed = this.fesTopPos.y * 0.72;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) this.fesTopPos.z -= panSpeed * dt;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) this.fesTopPos.z += panSpeed * dt;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) this.fesTopPos.x -= panSpeed * dt;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) this.fesTopPos.x += panSpeed * dt;
+      if (this.keys.has('KeyQ')) this.fesTopPos.y = Math.min(1300, this.fesTopPos.y + 380 * dt);
+      if (this.keys.has('KeyE')) this.fesTopPos.y = Math.max(160, this.fesTopPos.y - 380 * dt);
+      this.fesTopPos.x = THREE.MathUtils.clamp(this.fesTopPos.x, FES_BOUNDS.minX, FES_BOUNDS.maxX);
+      this.fesTopPos.z = THREE.MathUtils.clamp(this.fesTopPos.z, FES_BOUNDS.minZ, FES_BOUNDS.maxZ);
+      this.camera.position.lerp(this.fesTopPos, Math.min(1, dt * 8));
+      this.camera.rotation.set(-Math.PI / 2, 0, 0);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 54, 6, dt);
+      this.camera.updateProjectionMatrix();
+      return;
+    }
+
+    if (this.onMotorcycle && this.bike) {
+      this.nearMotorcycle = false;
+      const throttle =
+        (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) +
+        (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? -1 : 0);
+      const steerInput =
+        (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0) +
+        (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? -1 : 0);
+      const boosting =
+        throttle > 0 && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+      const maxSpeed = boosting ? 48 : 38;
+
+      if (throttle > 0) {
+        const accel = boosting ? 28 : 22;
+        this.bikeSpeed = Math.min(maxSpeed, this.bikeSpeed + accel * dt);
+      } else if (throttle < 0) {
+        if (this.bikeSpeed > 0.5) {
+          this.bikeSpeed = Math.max(0, this.bikeSpeed - 34 * dt); // crisp front brake
+        } else {
+          this.bikeSpeed = Math.max(-9, this.bikeSpeed - 12 * dt); // reverse
+        }
+      } else {
+        this.bikeSpeed = THREE.MathUtils.damp(this.bikeSpeed, 0, 1.5, dt);
+      }
+
+      // Velocity-scaled turning (works gently at slow speeds, agile at cruising speed)
+      const absSpd = Math.abs(this.bikeSpeed);
+      if (absSpd > 0.25 && steerInput !== 0) {
+        const dirSign = this.bikeSpeed >= 0 ? 1 : -1;
+        const speedFactor = THREE.MathUtils.clamp(absSpd / 11, 0.35, 1.15);
+        const turnRate = boosting ? 1.55 : 1.95;
+        this.bikeYaw += steerInput * turnRate * speedFactor * dt * dirSign;
+      }
+
+      const bfx = -Math.sin(this.bikeYaw);
+      const bfz = -Math.cos(this.bikeYaw);
+      const rawX = this.bikePos.x + bfx * this.bikeSpeed * dt;
+      const rawZ = this.bikePos.z + bfz * this.bikeSpeed * dt;
+      const [rx, rz] = this.resolveFesPolygonCollisions(rawX, rawZ, 0.92);
+      const hitWall = Math.hypot(rx - rawX, rz - rawZ) > 0.01;
+      if (hitWall) {
+        this.bikeSpeed *= 0.55; // scrub speed on scrape instead of sticking
+      }
+      this.bikePos.x = THREE.MathUtils.clamp(rx, FES_BOUNDS.minX, FES_BOUNDS.maxX);
+      this.bikePos.z = THREE.MathUtils.clamp(rz, FES_BOUNDS.minZ, FES_BOUNDS.maxZ);
+      this.playerPos.set(this.bikePos.x, 1.66, this.bikePos.z);
+      this.playerYaw = this.bikeYaw;
+
+      // Animate bike lean, handlebar steering, and wheel spin
+      const targetLean =
+        steerInput * THREE.MathUtils.clamp(absSpd / 16, 0, 1) * 0.42 * (this.bikeSpeed >= 0 ? 1 : -1);
+      this.bikeLean = THREE.MathUtils.damp(this.bikeLean, targetLean, 9, dt);
+      this.bikeSteer = THREE.MathUtils.damp(this.bikeSteer, steerInput * 0.36, 12, dt);
+      this.bike.group.position.copy(this.bikePos);
+      this.bike.group.rotation.y = this.bikeYaw;
+      this.bike.leanPivot.rotation.z = this.bikeLean;
+      this.bike.frontFork.rotation.y = this.bikeSteer;
+      this.bike.frontWheel.rotation.x -= (this.bikeSpeed / 0.32) * dt;
+      this.bike.rearWheel.rotation.x -= (this.bikeSpeed / 0.32) * dt;
+
+      // Smooth 3rd-person chase camera behind bike with gentle speed FOV
+      const camDist = 4.6 + Math.min(1.6, absSpd * 0.035);
+      _v1.set(
+        this.bikePos.x - bfx * camDist,
+        2.35 + Math.min(0.45, absSpd * 0.008),
+        this.bikePos.z - bfz * camDist
+      );
+      this.bikeChaseCamPos.lerp(_v1, Math.min(1, dt * 8.5));
+      this.camera.position.copy(this.bikeChaseCamPos);
+      this.camera.lookAt(
+        this.bikePos.x + bfx * 6.5,
+        1.15,
+        this.bikePos.z + bfz * 6.5
+      );
+      const targetFov = 66 + Math.min(12, absSpd * 0.25);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5, dt);
+      this.camera.updateProjectionMatrix();
+      return;
+    }
+
+    // Track proximity to parked motorcycle for [F] Ride prompt
+    this.nearMotorcycle =
+      !!this.bike &&
+      Math.hypot(this.playerPos.x - this.bikePos.x, this.playerPos.z - this.bikePos.z) <= 4.5;
+
+    // Keyboard look fallback (ArrowLeft/ArrowRight)
+    if (this.keys.has('ArrowLeft')) this.playerYaw += dt * 1.9;
+    if (this.keys.has('ArrowRight')) this.playerYaw -= dt * 1.9;
+
+    const fwdX = -Math.sin(this.playerYaw);
+    const fwdZ = -Math.cos(this.playerYaw);
+    const rightX = Math.cos(this.playerYaw);
+    const rightZ = -Math.sin(this.playerYaw);
+
+    let moveF = 0;
+    let moveR = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveF += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveF -= 1;
+    if (this.keys.has('KeyD')) moveR += 1;
+    if (this.keys.has('KeyA')) moveR -= 1;
+
+    const moving = moveF !== 0 || moveR !== 0;
+    const sprinting =
+      moving &&
+      !this.crouching &&
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const moveSpeed = this.crouching ? 4.5 : sprinting ? 18.0 : 8.5;
+
+    if (moving && this.fesLoaded) {
+      const len = Math.hypot(moveF, moveR);
+      const nx = (fwdX * (moveF / len) + rightX * (moveR / len)) * moveSpeed * dt;
+      const nz = (fwdZ * (moveF / len) + rightZ * (moveR / len)) * moveSpeed * dt;
+      const [rx, rz] = this.resolveFesPolygonCollisions(
+        this.playerPos.x + nx,
+        this.playerPos.z + nz,
+        0.38
+      );
+      this.playerPos.x = THREE.MathUtils.clamp(rx, FES_BOUNDS.minX, FES_BOUNDS.maxX);
+      this.playerPos.z = THREE.MathUtils.clamp(rz, FES_BOUNDS.minZ, FES_BOUNDS.maxZ);
+
+      if (this.playerGrounded) {
+        this.walkBob += dt * (this.crouching ? 6.2 : sprinting ? 12.2 : 8.8);
+        this.stepTimer -= dt;
+        if (this.stepTimer <= 0) {
+          this.stepTimer = this.crouching ? 0.56 : sprinting ? 0.27 : 0.41;
+          this.sound.playFootstep(false);
+        }
+      }
+    } else {
+      this.stepTimer = 0.08;
+    }
+
+    if (!this.playerGrounded || this.playerVelY > 0) {
+      this.playerVelY -= 20.5 * dt;
+      this.playerJumpY += this.playerVelY * dt;
+      if (this.playerJumpY <= 0) {
+        this.playerJumpY = 0;
+        this.playerVelY = 0;
+        this.playerGrounded = true;
+      }
+    }
+
+    const targetEyeOffset = this.crouching ? 1.02 : 1.66;
+    this.eyeOffset = THREE.MathUtils.damp(this.eyeOffset, targetEyeOffset, 12, dt);
+    const targetEyeY = this.eyeOffset + this.playerJumpY;
+    this.playerPos.y = THREE.MathUtils.damp(this.playerPos.y, targetEyeY, 18, dt);
+
+    const bobY =
+      moving && this.fesLoaded && this.playerGrounded
+        ? Math.sin(this.walkBob) * (this.crouching ? 0.014 : 0.024)
+        : Math.sin(this.totalTime * 1.4) * 0.006;
+
+    this.camera.position.set(this.playerPos.x, this.playerPos.y + bobY, this.playerPos.z);
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
   }
 
   private updatePlayerAndRifle(dt: number, shakeX: number, shakeY: number) {
@@ -3829,6 +4429,12 @@ export class SandAndSignalEngine {
       missileImpactHold: this.impactHoldTimer > 0,
       missileTti: Number(this.missileTti.toFixed(1)),
       missileStaticBurst: this.missileStaticBurst,
+      act1Loading: this.fesLoading,
+      act1Error: this.fesError,
+      act1TopView: this.fesTopView,
+      onMotorcycle: this.onMotorcycle,
+      nearMotorcycle: this.nearMotorcycle,
+      bikeSpeedKmh: Math.round(Math.abs(this.bikeSpeed) * 3.6),
     });
   }
 
@@ -3849,6 +4455,30 @@ export class SandAndSignalEngine {
 
     if (this.customMapRoot) {
       this.customMapRoot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
+    }
+    if (this.fesMapRoot) {
+      this.fesMapRoot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
+    }
+    if (this.bike) {
+      this.bike.group.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.geometry?.dispose();
           if (Array.isArray(obj.material)) {

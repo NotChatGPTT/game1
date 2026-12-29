@@ -8,7 +8,8 @@ export type GamePhase =
   | 'command_room'
   | 'berm_combat'
   | 'prologue_cleared'
-  | 'player_dead';
+  | 'player_dead'
+  | 'act1_fes';
 
 export interface TargetProjection {
   id: number;
@@ -93,6 +94,13 @@ export interface HudSnapshot {
   missileImpactHold: boolean;
   missileTti: number; // seconds to impact
   missileStaticBurst: number; // 0..1 brief feed cut static
+  // Act 1 Downtown Fes exploration state
+  act1Loading: boolean;
+  act1Error: string | null;
+  act1TopView: boolean;
+  onMotorcycle: boolean;
+  nearMotorcycle: boolean;
+  bikeSpeedKmh: number;
 }
 
 export const INTRO_CARDS = {
@@ -175,4 +183,10 @@ export const INITIAL_HUD_SNAPSHOT: HudSnapshot = {
   missileImpactHold: false,
   missileTti: 0,
   missileStaticBurst: 0,
+  act1Loading: false,
+  act1Error: null,
+  act1TopView: false,
+  onMotorcycle: false,
+  nearMotorcycle: false,
+  bikeSpeedKmh: 0,
 };
