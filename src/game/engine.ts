@@ -223,12 +223,28 @@ const INITIAL_AMMO = 3;
 const MAP_GLB_URL = '/src/assets/map.glb';
 const FES_GLB_URL = new URL('../assets/downtown_fes.glb', import.meta.url).href;
 
-// World bounds for the custom map.glb (Berm runs North–South at X ≈ 54..60, Outpost East +X, Desert West -X)
-const MAP_MIN_DRONE_X = -102;
-const MAP_MAX_DRONE_X = 108;
-const MAP_MIN_DRONE_Z = -22;
-const MAP_MAX_DRONE_Z = 94;
-const BERM_CREST_X = 56.2;
+// World bounds for the custom map.glb (Berm runs North–South at X ≈ 281.7..308.1, Outpost East +X, Desert West -X)
+const MAP_MIN_DRONE_X = 120;
+const MAP_MAX_DRONE_X = 360;
+const MAP_MIN_DRONE_Z = -30;
+const MAP_MAX_DRONE_Z = 95;
+const BERM_CREST_X = 292.0;
+
+// Main Building world-space bounds (Ground_Building_Floor: [318.8, 2.23, 8.9]..[340.8, 2.23, 24.9])
+const MAIN_MIN_X = 318.8;
+const MAIN_MAX_X = 340.8;
+const MAIN_MIN_Z = 8.9;
+const MAIN_MAX_Z = 24.9;
+const MAIN_FLOOR_Y = 2.23;
+
+// Five fortified fighting positions on the Berm crest (exact world-space centers from map.glb)
+const FIGHTING_POSITIONS: ReadonlyArray<[number, number, number]> = [
+  [290.2, 7.68, 38.0], // Fighting Position 1
+  [290.7, 7.68, 28.0], // Fighting Position 2
+  [292.0, 7.68, 18.0], // Fighting Position 3
+  [293.7, 7.68, 8.0],  // Fighting Position 4
+  [295.2, 7.68, -2.0], // Fighting Position 5
+];
 
 export class SandAndSignalEngine {
   private container: HTMLElement;
@@ -257,9 +273,12 @@ export class SandAndSignalEngine {
   private customMapRoot: THREE.Group | null = null;
   private groundMeshes: THREE.Object3D[] = [];
   private heightGrid: Float32Array | null = null;
-  private readonly heightGridRes = 128;
-  private readonly heightGridMin = -120;
-  private readonly heightGridMax = 120;
+  private readonly heightGridResX = 192;
+  private readonly heightGridResZ = 128;
+  private readonly heightGridMinX = -100;
+  private readonly heightGridMaxX = 380;
+  private readonly heightGridMinZ = -80;
+  private readonly heightGridMaxZ = 120;
   private deckBoxes: THREE.Box3[] = [];
   private mapLoaded = false;
   private mapError: string | null = null;
@@ -297,10 +316,11 @@ export class SandAndSignalEngine {
   private rifleVm: RifleViewModel | null = null;
   private rifleLight: THREE.PointLight | null = null;
   private wallBoxes: WallBox[] = [];
-  private readonly radioDeskPos = new THREE.Vector3(102.0, 3.27, 21.9);
-  private readonly mainDoorPos = new THREE.Vector3(94.0, 3.4, 24.85);
-  private readonly radioDoorPos = new THREE.Vector3(99.2, 3.4, 21.55);
-  private readonly bermRallyPos = new THREE.Vector3(64.0, 3.2, 20.0);
+  // East-South Command/Radio bay inside Main Building (X: 335.1..340.5, Z: 14.0..24.6, floor Y=2.23)
+  private readonly radioDeskPos = new THREE.Vector3(338.2, MAIN_FLOOR_Y + 0.78, 22.0);
+  private readonly mainDoorPos = new THREE.Vector3(331.5, MAIN_FLOOR_Y + 0.9, 24.75);
+  private readonly radioDoorPos = new THREE.Vector3(335.0, MAIN_FLOOR_Y + 0.9, 20.4);
+  private readonly bermRallyPos = new THREE.Vector3(299.5, 4.4, 18.0);
 
   private technicals: TechnicalState[] = [];
   private soldiers: SoldierState[] = [];
@@ -327,8 +347,8 @@ export class SandAndSignalEngine {
   private batteryVolts = 16.4;
   private flashExposure = 0;
 
-  // On-foot player & rifle state (Server/Command room -> Berm combat)
-  private playerPos = new THREE.Vector3(102.0, 4.15, 20.15);
+  // On-foot player & rifle state (Command room -> Berm combat)
+  private playerPos = new THREE.Vector3(338.2, MAIN_FLOOR_Y + 1.66, 20.15);
   private playerYaw = Math.PI; // PI faces South (+Z) at Radio Desk
   private playerPitch = -0.16;
   private hasGear = false;
@@ -370,13 +390,13 @@ export class SandAndSignalEngine {
   private peekUpOffset = 0;
 
   // Drone kinematics (autonomous high-altitude loiter + MW2 Predator missile cam)
-  private dronePos = new THREE.Vector3(-4, 78, 18);
+  private dronePos = new THREE.Vector3(260, 78, 18);
   private droneVel = new THREE.Vector3();
   private droneYaw = 0;
   private dronePitch = -0.82;
   private droneRoll = 0;
   private loiterAngle = 0.2;
-  private camLookTarget = new THREE.Vector3(-18, 3, 20);
+  private camLookTarget = new THREE.Vector3(198, 3, 20);
   private activeMissile: MissileState | null = null;
   private missileBoosting = false;
   private missileSpeed = 30;
@@ -451,7 +471,7 @@ export class SandAndSignalEngine {
 
     this.camera = new THREE.PerspectiveCamera(72, width / height, 0.08, 2400);
     this.camera.rotation.order = 'YXZ';
-    this.camera.position.set(106, 28, 48);
+    this.camera.position.set(356, 34, 58);
     this.scene.add(this.camera);
 
     // First-person rifle viewmodel attached directly to camera (hidden until picked up)
@@ -476,14 +496,16 @@ export class SandAndSignalEngine {
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(0xe6ddd0, 1.65);
-    this.sunLight.position.set(-135, 68, 95);
+    this.sunLight.position.set(135, 82, 110);
+    this.sunLight.target.position.set(270, 4, 18);
+    this.scene.add(this.sunLight.target);
     if (!this.isSoftwareGl) {
       this.sunLight.castShadow = true;
       this.sunLight.shadow.mapSize.set(2048, 2048);
       this.sunLight.shadow.camera.near = 20;
-      this.sunLight.shadow.camera.far = 420;
-      this.sunLight.shadow.camera.left = -150;
-      this.sunLight.shadow.camera.right = 150;
+      this.sunLight.shadow.camera.far = 480;
+      this.sunLight.shadow.camera.left = -165;
+      this.sunLight.shadow.camera.right = 165;
       this.sunLight.shadow.camera.top = 150;
       this.sunLight.shadow.camera.bottom = -150;
       this.sunLight.shadow.bias = -0.0005;
@@ -492,7 +514,7 @@ export class SandAndSignalEngine {
     this.scene.add(this.sunLight);
 
     this.rimLight = new THREE.DirectionalLight(0x748594, 0.30);
-    this.rimLight.position.set(125, 42, -105);
+    this.rimLight.position.set(380, 46, -105);
     this.scene.add(this.rimLight);
 
     // Dynamic transient blast light illuminating desert dunes & wrecks on impact
@@ -571,7 +593,11 @@ export class SandAndSignalEngine {
   ): THREE.MeshStandardMaterial {
     const lower = name.toLowerCase();
 
-    if (lower.includes('sun bleached') || lower.includes('outpost concrete')) {
+    if (
+      lower.includes('sun bleached') ||
+      lower.includes('outpost concrete') ||
+      lower.includes('base_concrete')
+    ) {
       return new THREE.MeshStandardMaterial({
         map: texPool.concreteAlbedo,
         roughnessMap: texPool.concreteRough,
@@ -579,6 +605,36 @@ export class SandAndSignalEngine {
         roughness: 0.94,
         metalness: 0.02,
         envMapIntensity: 0.48,
+      });
+    }
+    if (lower.includes('base_floor')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.concreteAlbedo,
+        roughnessMap: texPool.concreteRough,
+        color: 0x8e867c,
+        roughness: 0.88,
+        metalness: 0.03,
+        envMapIntensity: 0.46,
+      });
+    }
+    if (lower.includes('base_gravel')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.25,
+        roughnessMap: texPool.sandRough,
+        color: 0x7b7266,
+        roughness: 0.96,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
+    if (lower.includes('plastic_black')) {
+      return new THREE.MeshStandardMaterial({
+        color: 0x26282b,
+        roughness: 0.55,
+        metalness: 0.12,
+        envMapIntensity: 0.5,
       });
     }
     if (lower.includes('darker repaired')) {
@@ -716,12 +772,16 @@ export class SandAndSignalEngine {
   }
 
   private bakeHeightField(terrainMeshes: THREE.Mesh[], deckMeshes: THREE.Mesh[]) {
-    const res = this.heightGridRes;
-    const stride = res + 1;
-    const min = this.heightGridMin;
-    const max = this.heightGridMax;
-    const span = max - min;
-    const grid = new Float32Array(stride * stride);
+    const resX = this.heightGridResX;
+    const resZ = this.heightGridResZ;
+    const stride = resX + 1;
+    const minX = this.heightGridMinX;
+    const maxX = this.heightGridMaxX;
+    const minZ = this.heightGridMinZ;
+    const maxZ = this.heightGridMaxZ;
+    const spanX = maxX - minX;
+    const spanZ = maxZ - minZ;
+    const grid = new Float32Array(stride * (resZ + 1));
     grid.fill(-1e9);
 
     for (const mesh of terrainMeshes) {
@@ -730,13 +790,14 @@ export class SandAndSignalEngine {
       mesh.updateWorldMatrix(true, false);
       const mw = mesh.matrixWorld;
       const count = pos.count;
-      for (let i = 0; i < count; i++) {
+      // For very dense 720k-tri terrain, stride-sample when software GL is active for crisp startup
+      const step = this.isSoftwareGl && count > 100000 ? 2 : 1;
+      for (let i = 0; i < count; i += step) {
         _v1.fromBufferAttribute(pos, i).applyMatrix4(mw);
-        const fx = ((_v1.x - min) / span) * res;
-        const fz = ((_v1.z - min) / span) * res;
-        const ix = Math.round(fx);
-        const iz = Math.round(fz);
-        if (ix >= 0 && ix <= res && iz >= 0 && iz <= res) {
+        if (_v1.x < minX || _v1.x > maxX || _v1.z < minZ || _v1.z > maxZ) continue;
+        const ix = Math.round(((_v1.x - minX) / spanX) * resX);
+        const iz = Math.round(((_v1.z - minZ) / spanZ) * resZ);
+        if (ix >= 0 && ix <= resX && iz >= 0 && iz <= resZ) {
           const idx = iz * stride + ix;
           if (_v1.y > grid[idx]) grid[idx] = _v1.y;
         }
@@ -744,17 +805,17 @@ export class SandAndSignalEngine {
     }
 
     // Fill any sparse/unhit grid cells via fast horizontal/vertical neighbor passes
-    for (let pass = 0; pass < 3; pass++) {
-      for (let iz = 0; iz <= res; iz++) {
-        for (let ix = 0; ix <= res; ix++) {
+    for (let pass = 0; pass < 4; pass++) {
+      for (let iz = 0; iz <= resZ; iz++) {
+        for (let ix = 0; ix <= resX; ix++) {
           const idx = iz * stride + ix;
           if (grid[idx] > -1e8) continue;
           let sum = 0;
           let cnt = 0;
           if (ix > 0 && grid[idx - 1] > -1e8) { sum += grid[idx - 1]; cnt++; }
-          if (ix < res && grid[idx + 1] > -1e8) { sum += grid[idx + 1]; cnt++; }
+          if (ix < resX && grid[idx + 1] > -1e8) { sum += grid[idx + 1]; cnt++; }
           if (iz > 0 && grid[idx - stride] > -1e8) { sum += grid[idx - stride]; cnt++; }
-          if (iz < res && grid[idx + stride] > -1e8) { sum += grid[idx + stride]; cnt++; }
+          if (iz < resZ && grid[idx + stride] > -1e8) { sum += grid[idx + stride]; cnt++; }
           if (cnt > 0) grid[idx] = sum / cnt;
         }
       }
@@ -807,24 +868,15 @@ export class SandAndSignalEngine {
         const terrainMeshesForBake: THREE.Mesh[] = [];
         const deckMeshesForBake: THREE.Mesh[] = [];
 
-        let wallMatForDoorway: THREE.MeshStandardMaterial | null = null;
         root.traverse((obj) => {
           if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
           const mesh = obj as THREE.Mesh;
           const meshName = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
           const isTerrainSurface = /terrain|berm|wadi|track/i.test(meshName);
-          const isDeckLike = /bridge deck|compacted yard apron|compacted-earth pad/i.test(meshName);
-
-          // Hide static closed doors & swap solid Service room partition for one with a real open doorway
-          if (/service room partition/i.test(meshName)) {
-            mesh.visible = false;
-            wallMatForDoorway = getMaterial(Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
-            return;
-          }
-          if (/radio room door panel|main entrance steel door/i.test(meshName)) {
-            mesh.visible = false;
-            return;
-          }
+          const isDeckLike =
+            /bridge deck|ground_building_floor|ground_yard|floor pad|compacted yard apron|compacted-earth pad/i.test(
+              meshName
+            );
 
           // Generate seamless world-space planar UVs for meshes Blender exported without TEXCOORD_0
           if (!mesh.geometry.attributes.uv) {
@@ -837,8 +889,16 @@ export class SandAndSignalEngine {
             mesh.material = getMaterial(mesh.material);
           }
 
+          const triCount = mesh.geometry.index
+            ? mesh.geometry.index.count / 3
+            : (mesh.geometry.attributes.position?.count ?? 0) / 3;
+          const isHeavyProp = !isTerrainSurface && triCount > 4000;
+
           mesh.receiveShadow = !this.isSoftwareGl;
-          mesh.castShadow = !this.isSoftwareGl && !/terrain|berm|wadi|track|apron/i.test(meshName);
+          mesh.castShadow =
+            !this.isSoftwareGl &&
+            !isHeavyProp &&
+            !/terrain|berm|wadi|track|apron|ground_/i.test(meshName);
 
           if (isTerrainSurface) {
             terrainMeshesForBake.push(mesh);
@@ -853,8 +913,8 @@ export class SandAndSignalEngine {
         root.updateMatrixWorld(true);
         this.bakeHeightField(terrainMeshesForBake, deckMeshesForBake);
 
-        this.buildMapAccents(wallMatForDoorway);
-        this.buildBuildingColliders();
+        this.buildMapAccents();
+        this.buildBuildingColliders(root);
         this.spawnConvoy();
 
         if (this.phase === 'act1_fes') {
@@ -885,21 +945,67 @@ export class SandAndSignalEngine {
     );
   }
 
-  private buildBuildingColliders() {
-    // Accurate 3D AABB wall collision matching Main Building in map.glb
-    // Leaves wide open doorways at Radio Room (X=99.2, Z=[20.5,22.6]) and Main Entrance (Z=24.86, X=[92.3,95.7])
-    this.wallBoxes = [
-      { minX: 82.8, maxX: 105.2, minY: 2.0, maxY: 5.75, minZ: 8.8, maxZ: 9.5 }, // North exterior
-      { minX: 104.5, maxX: 105.2, minY: 2.0, maxY: 5.75, minZ: 8.8, maxZ: 25.2 }, // East exterior
-      { minX: 82.8, maxX: 83.5, minY: 2.0, maxY: 5.75, minZ: 8.8, maxZ: 25.2 }, // West exterior
-      { minX: 82.8, maxX: 92.3, minY: 2.0, maxY: 5.75, minZ: 24.5, maxZ: 25.2 }, // South left of main entrance
-      { minX: 95.7, maxX: 105.2, minY: 2.0, maxY: 5.75, minZ: 24.5, maxZ: 25.2 }, // South right of main entrance
-      { minX: 98.9, maxX: 99.5, minY: 2.0, maxY: 5.75, minZ: 9.6, maxZ: 20.5 }, // Radio partition north segment
-      { minX: 98.9, maxX: 99.5, minY: 2.0, maxY: 5.75, minZ: 22.6, maxZ: 23.9 }, // Radio partition south segment
-      { minX: 91.9, maxX: 92.5, minY: 2.0, maxY: 5.75, minZ: 9.6, maxZ: 22.5 }, // Dormitory partition
-      { minX: 100.5, maxX: 103.5, minY: 2.49, maxY: 3.3, minZ: 21.55, maxZ: 22.3 }, // Radio desk (low cover)
-      { minX: 100.2, maxX: 103.7, minY: 2.49, maxY: 4.25, minZ: 23.0, maxZ: 23.9 }, // Server racks
-    ];
+  private buildBuildingColliders(root?: THREE.Group) {
+    // Extract exact world-space AABBs directly from map.glb structural walls, perimeter cover, and fighting-position sandbags
+    const boxes: WallBox[] = [];
+    const tmpBox = new THREE.Box3();
+    if (root) {
+      root.traverse((obj) => {
+        if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
+        const mesh = obj as THREE.Mesh;
+        const name = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
+        if (/lintel/i.test(name)) return; // keep doorway openings passable
+        const isWallOrCover =
+          /wall_ext_|wall_int_|cover_low_perimeter|fighting position \d+ (front|side) sandbag/i.test(
+            name
+          );
+        if (!isWallOrCover) return;
+        tmpBox.setFromObject(mesh);
+        if (!tmpBox.isEmpty()) {
+          boxes.push({
+            minX: tmpBox.min.x,
+            maxX: tmpBox.max.x,
+            minY: tmpBox.min.y,
+            maxY: tmpBox.max.y,
+            minZ: tmpBox.min.z,
+            maxZ: tmpBox.max.z,
+          });
+        }
+      });
+    }
+
+    // Fallback safety if map meshes were missing
+    if (boxes.length === 0) {
+      boxes.push(
+        { minX: 318.8, maxX: 340.8, minY: 2.2, maxY: 5.5, minZ: 8.9, maxZ: 9.2 },
+        { minX: 340.5, maxX: 340.8, minY: 2.2, maxY: 5.5, minZ: 9.2, maxZ: 24.6 },
+        { minX: 318.8, maxX: 319.1, minY: 2.2, maxY: 5.5, minZ: 9.2, maxZ: 24.6 },
+        { minX: 318.8, maxX: 330.3, minY: 2.2, maxY: 5.5, minZ: 24.6, maxZ: 24.9 },
+        { minX: 332.7, maxX: 340.8, minY: 2.2, maxY: 5.5, minZ: 24.6, maxZ: 24.9 }
+      );
+    }
+
+    // Radio desk (low cover) & server rack cabinet inside the Command/Radio room
+    boxes.push(
+      {
+        minX: this.radioDeskPos.x - 1.35,
+        maxX: this.radioDeskPos.x + 1.35,
+        minY: MAIN_FLOOR_Y,
+        maxY: MAIN_FLOOR_Y + 0.8,
+        minZ: this.radioDeskPos.z - 0.42,
+        maxZ: this.radioDeskPos.z + 0.42,
+      },
+      {
+        minX: 336.4,
+        maxX: 339.9,
+        minY: MAIN_FLOOR_Y,
+        maxY: MAIN_FLOOR_Y + 1.75,
+        minZ: 23.2,
+        maxZ: 24.1,
+      }
+    );
+
+    this.wallBoxes = boxes;
   }
 
   private createRearmingScreenTexture(): THREE.CanvasTexture {
@@ -928,67 +1034,74 @@ export class SandAndSignalEngine {
     return tex;
   }
 
-  private buildMapAccents(partitionMat: THREE.MeshStandardMaterial | null) {
+  private buildMapAccents() {
     if (this.mapAccentsGroup) {
       this.scene.remove(this.mapAccentsGroup);
     }
     const group = new THREE.Group();
     this.beaconLights = [];
 
-    // Open doorway partition replacing solid Service room partition (X=99.2, open Z=[20.5, 22.6])
-    const wallMat =
-      partitionMat ??
-      new THREE.MeshStandardMaterial({ color: 0xa89f92, roughness: 0.94, metalness: 0.02 });
-    const addSeg = (w: number, h: number, d: number, x: number, y: number, z: number) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
-      m.position.set(x, y, z);
-      m.receiveShadow = !this.isSoftwareGl;
-      m.castShadow = !this.isSoftwareGl;
-      group.add(m);
-    };
-    addSeg(0.28, 3.2, 10.7, 99.2, 4.1, 15.15); // North segment Z: 9.8..20.5
-    addSeg(0.28, 3.2, 1.2, 99.2, 4.1, 23.2); // South segment Z: 22.6..23.8
-    addSeg(0.28, 1.3, 2.1, 99.2, 5.05, 21.55); // Header lintel over doorway
-
-    // Server/Command Room lighting + glowing drone-rearming monitor + VR & Rifle desk props
+    // Command / Radio Room (East-South bay: X=335.1..340.5, Z=14.0..24.6, floor Y=2.23)
     const roomLight = new THREE.PointLight(0xd2dde8, 8.5, 16, 1.5);
-    roomLight.position.set(101.9, 4.95, 20.6);
+    roomLight.position.set(337.9, MAIN_FLOOR_Y + 2.55, 19.6);
     group.add(roomLight);
 
-    const commonLight = new THREE.PointLight(0xd8cbb8, 5.0, 14, 1.6);
-    commonLight.position.set(95.6, 4.85, 20.5);
+    const commonLight = new THREE.PointLight(0xd8cbb8, 5.5, 15, 1.6);
+    commonLight.position.set(331.5, MAIN_FLOOR_Y + 2.55, 19.5);
     group.add(commonLight);
 
     this.shelterRedLight = new THREE.PointLight(0xff3e24, 5.5, 14, 1.6);
-    this.shelterRedLight.position.set(101.9, 4.6, 23.0);
+    this.shelterRedLight.position.set(338.1, MAIN_FLOOR_Y + 2.15, 22.9);
     group.add(this.shelterRedLight);
 
-    // Server rack LED strips on the 3 cabinets at Z=23.0
+    // Operator desk & server rack cabinet silhouettes inside Command Room
+    const deskMat = new THREE.MeshStandardMaterial({
+      color: 0x3b3d3e,
+      roughness: 0.72,
+      metalness: 0.25,
+    });
+    const deskTop = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.08, 0.84), deskMat);
+    deskTop.position.set(this.radioDeskPos.x, MAIN_FLOOR_Y + 0.74, this.radioDeskPos.z);
+    group.add(deskTop);
+    for (const lx of [-1.22, 1.22]) {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.74, 0.72), deskMat);
+      leg.position.set(this.radioDeskPos.x + lx, MAIN_FLOOR_Y + 0.37, this.radioDeskPos.z);
+      group.add(leg);
+    }
+
+    const rackMat = new THREE.MeshStandardMaterial({
+      color: 0x1d2023,
+      roughness: 0.52,
+      metalness: 0.55,
+    });
     const ledMat = new THREE.MeshBasicMaterial({ color: 0xff4b32 });
     const greenLedMat = new THREE.MeshBasicMaterial({ color: 0x6ce588 });
     for (let i = 0; i < 3; i++) {
-      const rx = 100.7 + i * 1.25;
+      const rx = 336.9 + i * 1.25;
+      const cab = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.75, 0.72), rackMat);
+      cab.position.set(rx, MAIN_FLOOR_Y + 0.875, 23.65);
+      group.add(cab);
       const strip = new THREE.Mesh(
         new THREE.BoxGeometry(0.16, 0.04, 0.03),
         i === 1 ? ledMat : greenLedMat
       );
-      strip.position.set(rx, 3.55, 23.03);
+      strip.position.set(rx, MAIN_FLOOR_Y + 1.25, 23.28);
       group.add(strip);
     }
 
-    // Glowing "DRONE REARMING" terminal on the Radio desk (faces North -Z toward operator chair)
+    // Glowing "DRONE REARMING" terminal on the Radio desk (faces North -Z toward operator)
     const monitorBase = new THREE.Mesh(
       new THREE.BoxGeometry(0.68, 0.42, 0.06),
       new THREE.MeshStandardMaterial({ color: 0x1d1f21, roughness: 0.5, metalness: 0.4 })
     );
-    monitorBase.position.set(102.0, 3.58, 22.12);
+    monitorBase.position.set(this.radioDeskPos.x, this.radioDeskPos.y + 0.31, this.radioDeskPos.z + 0.22);
     group.add(monitorBase);
 
     const screen = new THREE.Mesh(
       new THREE.PlaneGeometry(0.62, 0.36),
       new THREE.MeshBasicMaterial({ map: this.createRearmingScreenTexture() })
     );
-    screen.position.set(102.0, 3.58, 22.08);
+    screen.position.set(this.radioDeskPos.x, this.radioDeskPos.y + 0.31, this.radioDeskPos.z + 0.18);
     screen.rotation.y = Math.PI;
     group.add(screen);
 
@@ -998,8 +1111,8 @@ export class SandAndSignalEngine {
     group.add(this.deskProps.group);
 
     // Moroccan flag flying in the outpost yard east of the main building
-    const flagX = 107.2;
-    const flagZ = 27.5;
+    const flagX = 345.0;
+    const flagZ = 28.5;
     const flagGroundY = this.sampleMapHeight(flagX, flagZ);
     const poleMat = new THREE.MeshStandardMaterial({
       color: 0x626567,
@@ -1030,12 +1143,12 @@ export class SandAndSignalEngine {
       this.flagBaseZ[i] = attr.getZ(i);
     }
 
-    // Subtle emergency warning beacons on the Berm shelters & comms mast
+    // Subtle emergency warning beacons on Fighting Positions 1, 3, 5 & main building roof corner
     const beaconPositions: [number, number, number][] = [
-      [66.0, 3.85, 18.0],
-      [64.3, 2.35, 34.0],
-      [68.6, 4.55, 2.0],
-      [110.0, 9.65, 13.0],
+      [290.2, 10.05, 38.0],
+      [292.0, 10.05, 18.0],
+      [295.2, 10.05, -2.0],
+      [340.5, 7.15, 9.2],
     ];
     const bulbGeo = new THREE.SphereGeometry(0.22, 8, 8);
     const bulbMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f });
@@ -1044,7 +1157,7 @@ export class SandAndSignalEngine {
       bulb.position.set(bx, by, bz);
       group.add(bulb);
 
-      const light = new THREE.PointLight(0xff3824, 0, 26, 1.8);
+      const light = new THREE.PointLight(0xff3824, 0, 28, 1.8);
       light.position.set(bx, by + 0.15, bz);
       group.add(light);
       this.beaconLights.push(light);
@@ -1095,12 +1208,19 @@ export class SandAndSignalEngine {
   private rawGridHeight(x: number, z: number): number {
     const grid = this.heightGrid;
     if (!grid) return 2.0;
-    const res = this.heightGridRes;
-    const stride = res + 1;
-    const min = this.heightGridMin;
-    const span = this.heightGridMax - min;
-    const fx = THREE.MathUtils.clamp(((x - min) / span) * res, 0, res - 0.001);
-    const fz = THREE.MathUtils.clamp(((z - min) / span) * res, 0, res - 0.001);
+    const resX = this.heightGridResX;
+    const resZ = this.heightGridResZ;
+    const stride = resX + 1;
+    const fx = THREE.MathUtils.clamp(
+      ((x - this.heightGridMinX) / (this.heightGridMaxX - this.heightGridMinX)) * resX,
+      0,
+      resX - 0.001
+    );
+    const fz = THREE.MathUtils.clamp(
+      ((z - this.heightGridMinZ) / (this.heightGridMaxZ - this.heightGridMinZ)) * resZ,
+      0,
+      resZ - 0.001
+    );
     const x0 = Math.floor(fx);
     const z0 = Math.floor(fz);
     const tx = fx - x0;
@@ -1269,17 +1389,16 @@ export class SandAndSignalEngine {
   private spawnConvoy() {
     this.clearDynamicActors();
 
-    // 7 technical pickup trucks advancing East (+X) from the western Sahara approach toward the Berm (X ≈ 49..58)
-    // Truck 0 & Truck 6 run straight over the dry-wadi bridge corridor at Z ≈ 18!
+    // 7 technical pickup trucks advancing East (+X) from the western Sahara approach toward the new Berm (X ≈ 281.7..292)
     const formations: [number, number, number, number][] = [
       // [startX, startZ, stopX, lateralTargetZ]
-      [-78, 18.0, 35, 18.0],
-      [-70, 28.0, 36, 27.0],
-      [-68, 9.0, 38, 10.5],
-      [-84, 38.0, 33, 35.0],
-      [-74, 2.5, 40, 4.5],
-      [-92, 48.0, 31, 43.0],
-      [-96, 17.5, 28, 18.8],
+      [152, 18.0, 266, 18.0],
+      [160, 28.0, 267, 27.0],
+      [162, 9.0, 269, 10.5],
+      [146, 38.0, 264, 35.0],
+      [156, 2.5, 271, 4.5],
+      [138, 48.0, 262, 43.0],
+      [134, 17.5, 259, 18.8],
     ];
 
     formations.forEach(([sx, sz, stopX, targetZ], i) => {
@@ -1353,7 +1472,7 @@ export class SandAndSignalEngine {
     this.leanOffset = 0;
     this.leanRoll = 0;
     this.peekUpOffset = 0;
-    this.playerPos.set(102.0, 4.15, 20.15);
+    this.playerPos.set(338.2, MAIN_FLOOR_Y + 1.66, 20.15);
     this.playerYaw = Math.PI;
     this.playerPitch = -0.16;
     if (this.deskProps) this.deskProps.group.visible = true;
@@ -1446,6 +1565,7 @@ export class SandAndSignalEngine {
     this.sunLight.intensity = 1.25;
     this.sunLight.color.setHex(0xe2d4bf);
     this.sunLight.position.set(-140, 180, 110);
+    this.sunLight.target.position.set(0, 0, 0);
     this.rimLight.intensity = 0.22;
     if (this.bloomPass) {
       this.bloomPass.strength = 0.04;
@@ -1693,7 +1813,7 @@ export class SandAndSignalEngine {
     this.spawnConvoy();
     this.loiterAngle = 0.15;
     this.dronePos.set(
-      -4 + Math.cos(this.loiterAngle) * 34,
+      228 + Math.cos(this.loiterAngle) * 34,
       78,
       18 + Math.sin(this.loiterAngle) * 24
     );
@@ -1701,7 +1821,7 @@ export class SandAndSignalEngine {
     this.droneYaw = 0;
     this.dronePitch = -0.85;
     this.droneRoll = 0;
-    this.camLookTarget.set(-34, 3, 20);
+    this.camLookTarget.set(192, 3, 20);
     this.activeMissile = null;
     this.missileBoosting = false;
     this.boostHeldMouse = false;
@@ -1806,20 +1926,16 @@ export class SandAndSignalEngine {
     const count = Math.max(8, Math.min(12, survivingTrucks * 2));
 
     for (let i = 0; i < count; i++) {
-      const z = 6.0 + (i / Math.max(1, count - 1)) * 28.0 + (Math.random() - 0.5) * 1.4;
-      // Scan across the sand berm to stand directly on top of the crest peak
-      let bestX = BERM_CREST_X;
-      let bestY = -Infinity;
-      for (let x = 51.0; x <= 61.0; x += 0.5) {
-        const h = this.sampleMapHeight(x, z);
-        if (h > bestY) {
-          bestY = h;
-          bestX = x;
-        }
-      }
-      if (bestY <= -100) {
-        bestY = this.sampleMapHeight(BERM_CREST_X, z);
-      }
+      // Anchor defenders on the 5 fortified Fighting Positions on the Berm plus crest flanks
+      const fp = FIGHTING_POSITIONS[i % FIGHTING_POSITIONS.length];
+      const jitterX = (Math.random() - 0.5) * 1.4 - (i >= 5 ? 2.2 : 0);
+      const jitterZ = (Math.random() - 0.5) * 2.2;
+      const bestX = fp[0] + jitterX;
+      const z = fp[2] + jitterZ;
+      const bestY =
+        i < 5
+          ? Math.max(fp[1], this.sampleMapHeight(bestX, z))
+          : this.sampleMapHeight(bestX, z);
 
       const rig = createHostileSoldier(100 + i);
       rig.group.position.set(bestX, bestY, z);
@@ -2052,7 +2168,7 @@ export class SandAndSignalEngine {
     this.interactPrompt = '';
     this.headshots = 0;
     this.droneRearmSec = 120;
-    this.playerPos.set(102.0, 4.15, 20.15);
+    this.playerPos.set(338.2, MAIN_FLOOR_Y + 1.66, 20.15);
     this.playerYaw = Math.PI;
     this.playerPitch = -0.06;
     if (this.deskProps) this.deskProps.group.visible = false;
@@ -2146,7 +2262,7 @@ export class SandAndSignalEngine {
     for (let i = 0; i < this.wallBoxes.length; i++) {
       const b = this.wallBoxes[i];
       // Skip low interior furniture (desk / server racks) inside radio room
-      if (b.minX >= 100.0 && b.maxZ <= 24.0) continue;
+      if (b.minX >= 335.5 && b.minZ >= 21.0 && b.maxZ <= 24.4) continue;
       const dx = x2 - x1;
       const dz = z2 - z1;
       let tmin = 0;
@@ -2325,7 +2441,8 @@ export class SandAndSignalEngine {
     this.skyMat.uniforms.uHorizon.value.setHex(0x9f998e);
     this.skyMat.uniforms.uSunColor.value.setHex(0xeae2d6);
     this.hemiLight.intensity = 0.58;
-    this.sunLight.position.set(-135, 68, 95);
+    this.sunLight.position.set(135, 82, 110);
+    this.sunLight.target.position.set(270, 4, 18);
     this.rimLight.intensity = 0.30;
     if (this.bloomPass) {
       this.bloomPass.strength = 0.14;
@@ -2692,8 +2809,8 @@ export class SandAndSignalEngine {
     this.ambientDustTimer -= dt;
     if (this.ambientDustTimer <= 0 && this.mapLoaded) {
       this.ambientDustTimer = 0.36;
-      const dx = -85 + Math.random() * 145;
-      const dz = -8 + Math.random() * 78;
+      const dx = 145 + Math.random() * 165;
+      const dz = -12 + Math.random() * 82;
       _v1.set(dx, this.sampleMapHeight(dx, dz) + 1.4, dz);
       _v2.set(5.5 + Math.random() * 4.0, 0.35, -1.8);
       this.spawnParticle(_v1, _v2, 0x9c9488, 6.2, 15, 4.2, 0.09, 0.12);
@@ -2712,7 +2829,11 @@ export class SandAndSignalEngine {
     const inShelter =
       this.phase === 'vr_removing' ||
       this.phase === 'command_room' ||
-      (this.phase === 'berm_combat' && this.playerPos.x >= 83.0 && this.playerPos.z <= 25.0);
+      (this.phase === 'berm_combat' &&
+        this.playerPos.x >= MAIN_MIN_X &&
+        this.playerPos.x <= MAIN_MAX_X &&
+        this.playerPos.z >= MAIN_MIN_Z &&
+        this.playerPos.z <= MAIN_MAX_Z);
     this.sound.updateAmbience(
       this.phase === 'drone_play' || this.phase === 'disembark',
       this.droneVel.length(),
@@ -2861,8 +2982,8 @@ export class SandAndSignalEngine {
         t.pos.z += Math.cos(t.yaw) * t.speed * dt;
 
         // Loop convoy smoothly back in title/intro scenes so the desert approach stays alive
-        if (isIdleTitle && t.pos.x > 16) {
-          t.pos.x = -92 - (i % 3) * 6;
+        if (isIdleTitle && t.pos.x > 250) {
+          t.pos.x = 136 - (i % 3) * 6;
         }
       }
 
@@ -2922,8 +3043,8 @@ export class SandAndSignalEngine {
             _v1.set(t.pos.x + 0.4, t.pos.y + 2.15, t.pos.z),
             _v2.set(
               BERM_CREST_X + 2 + Math.random() * 6,
-              3.4 + Math.random() * 2.2,
-              6 + Math.random() * 26
+              7.8 + Math.random() * 2.0,
+              0 + Math.random() * 38
             )
           );
           if (Math.random() > 0.35) this.sound.playGunshot();
@@ -2935,10 +3056,10 @@ export class SandAndSignalEngine {
       if (t.pos.x > maxTruckX) maxTruckX = t.pos.x;
     }
 
-    // Trigger disembark if a surviving truck closes within ~26m of the Berm during drone_play
+    // Trigger disembark if a surviving truck closes within ~34m of the Berm during drone_play
     if (
       this.phase === 'drone_play' &&
-      maxTruckX > 24 &&
+      maxTruckX > 254 &&
       this.missiles.length === 0 &&
       !this.activeMissile &&
       this.impactHoldTimer <= 0
@@ -2962,8 +3083,8 @@ export class SandAndSignalEngine {
       rig.group.rotation.y = Math.PI / 2;
       this.scene.add(rig.group);
 
-      const targetX = 45.5 + Math.random() * 4.0;
-      const targetZ = THREE.MathUtils.clamp(t.pos.z + (s - 1) * 4.2, 2, 42);
+      const targetX = 278.5 + Math.random() * 4.5;
+      const targetZ = THREE.MathUtils.clamp(t.pos.z + (s - 1) * 4.2, -2, 40);
 
       this.soldiers.push({
         id: 500 + t.id * 3 + s,
@@ -3139,8 +3260,8 @@ export class SandAndSignalEngine {
             _v1.set(s.pos.x + 0.4, s.pos.y + 1.35, s.pos.z),
             _v2.set(
               BERM_CREST_X + 2 + Math.random() * 7,
-              3.2 + Math.random() * 2.4,
-              4 + Math.random() * 30
+              7.8 + Math.random() * 2.0,
+              0 + Math.random() * 38
             )
           );
         }
@@ -3494,7 +3615,7 @@ export class SandAndSignalEngine {
     ) {
       // Sweeping patrol over the Moroccan outpost, Berm shelters, and desert valley facing West
       const sway = Math.sin(this.totalTime * 0.22) * 14;
-      this.dronePos.set(66, 30 + Math.sin(this.totalTime * 0.35) * 1.8, 18 + sway * 0.6);
+      this.dronePos.set(300, 34 + Math.sin(this.totalTime * 0.35) * 1.8, 18 + sway * 0.6);
       this.drone.group.visible = true;
       this.drone.group.position.copy(this.dronePos);
       this.drone.group.rotation.set(
@@ -3504,14 +3625,14 @@ export class SandAndSignalEngine {
       );
 
       if (this.phase === 'intro_brother_a') {
-        _v1.set(118, 34, 52);
-        _camTarget.set(22, 4, 16);
+        _v1.set(364, 38, 60);
+        _camTarget.set(258, 6, 18);
       } else if (this.phase === 'intro_brother_b') {
-        _v1.set(76, 15, 25);
-        _camTarget.set(18, 3, 18);
+        _v1.set(316, 18, 28);
+        _camTarget.set(252, 5, 18);
       } else {
-        _v1.set(108, 28, 46 + sway * 0.55);
-        _camTarget.set(16, 4, 18);
+        _v1.set(356, 34, 54 + sway * 0.55);
+        _camTarget.set(256, 6, 18);
       }
       this.camera.position.lerp(_v1, Math.min(1, dt * 2.2));
       this.camera.lookAt(_camTarget);
@@ -3525,7 +3646,7 @@ export class SandAndSignalEngine {
       const prevX = this.dronePos.x;
       const prevZ = this.dronePos.z;
       this.loiterAngle += dt * 0.085;
-      const orbitX = -4 + Math.cos(this.loiterAngle) * 34;
+      const orbitX = 228 + Math.cos(this.loiterAngle) * 34;
       const orbitZ = 18 + Math.sin(this.loiterAngle) * 24;
       const orbitY = 78 + Math.sin(this.totalTime * 0.25) * 2.4;
       this.dronePos.set(orbitX, orbitY, orbitZ);
@@ -3606,8 +3727,8 @@ export class SandAndSignalEngine {
       const panSpeed = 52;
       this.camLookTarget.x += (rightX * panR + fwdX * panF) * panSpeed * dt;
       this.camLookTarget.z += (rightZ * panR + fwdZ * panF) * panSpeed * dt;
-      this.camLookTarget.x = THREE.MathUtils.clamp(this.camLookTarget.x, -102, 58);
-      this.camLookTarget.z = THREE.MathUtils.clamp(this.camLookTarget.z, -14, 58);
+      this.camLookTarget.x = THREE.MathUtils.clamp(this.camLookTarget.x, 125, 294);
+      this.camLookTarget.z = THREE.MathUtils.clamp(this.camLookTarget.z, -16, 62);
       this.camLookTarget.y = this.sampleMapHeight(this.camLookTarget.x, this.camLookTarget.z) + 1.2;
 
       const vibAmp = this.cameraMode === 'fpv' ? 0.03 : 0.012;
@@ -3639,8 +3760,8 @@ export class SandAndSignalEngine {
 
     if (this.phase === 'disembark') {
       // Dramatic hold framing the halted trucks & disembarking squads rushing the Berm
-      _v1.set(12 + shakeX, 27 + shakeY, 54);
-      _camTarget.set(38, 3, 21);
+      _v1.set(240 + shakeX, 28 + shakeY, 56);
+      _camTarget.set(274, 5, 20);
       this.drone.group.visible = false;
       this.camera.position.lerp(_v1, Math.min(1, dt * 2.2));
       this.camera.lookAt(_camTarget);
@@ -3662,19 +3783,19 @@ export class SandAndSignalEngine {
       const duration = 2.0;
       this.vrProgress = THREE.MathUtils.clamp(this.phaseTime / duration, 0, 1);
 
-      // Wake up seated in the Server / Command Room chair and rise toward standing height facing the desk
+      // Wake up seated in the Command Room chair and rise toward standing height facing the desk
       const riseEase = 1 - Math.pow(1 - this.vrProgress, 3);
-      _v1.set(102.0, 3.68, 20.55);
-      _v2.set(102.0, 4.15, 20.15);
+      _v1.set(338.2, MAIN_FLOOR_Y + 1.19, 20.55);
+      _v2.set(338.2, MAIN_FLOOR_Y + 1.66, 20.15);
       this.camera.position.lerpVectors(_v1, _v2, riseEase);
       this.camera.position.x += shakeX * 0.14;
       this.camera.position.y += shakeY * 0.14;
-      this.camera.lookAt(102.0, 3.35 + (1 - riseEase) * 0.25, 22.0);
+      this.camera.lookAt(338.2, MAIN_FLOOR_Y + 0.86 + (1 - riseEase) * 0.25, 22.0);
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 66, 4, dt);
       this.camera.updateProjectionMatrix();
 
       if (this.vrProgress >= 1) {
-        this.playerPos.set(102.0, 4.15, 20.15);
+        this.playerPos.set(338.2, MAIN_FLOOR_Y + 1.66, 20.15);
         this.playerYaw = Math.PI;
         this.playerPitch = -0.16;
         this.setPhase('command_room');
@@ -3732,12 +3853,15 @@ export class SandAndSignalEngine {
     x: number,
     z: number,
     radius: number,
-    boxes: WallBox[] = this.wallBoxes
+    boxes: WallBox[] = this.wallBoxes,
+    feetY?: number
   ): [number, number] {
     let px = x;
     let pz = z;
     for (let i = 0; i < boxes.length; i++) {
       const b = boxes[i];
+      // Allow vaulting/jumping cleanly over low perimeter walls and sandbags when feet clear them
+      if (feetY !== undefined && feetY > b.maxY - 0.18) continue;
       const cx = THREE.MathUtils.clamp(px, b.minX, b.maxX);
       const cz = THREE.MathUtils.clamp(pz, b.minZ, b.maxZ);
       const dx = px - cx;
@@ -3983,10 +4107,10 @@ export class SandAndSignalEngine {
 
     // Track whether the player is actually exposed outside concrete building cover
     const insideMainCheck =
-      this.playerPos.x >= 83.0 &&
-      this.playerPos.x <= 105.0 &&
-      this.playerPos.z >= 9.0 &&
-      this.playerPos.z <= 25.0;
+      this.playerPos.x >= MAIN_MIN_X &&
+      this.playerPos.x <= MAIN_MAX_X &&
+      this.playerPos.z >= MAIN_MIN_Z &&
+      this.playerPos.z <= MAIN_MAX_Z;
     if (this.phase === 'berm_combat' && !insideMainCheck) {
       this.losExposedTime += dt;
     } else {
@@ -4024,9 +4148,16 @@ export class SandAndSignalEngine {
       const len = Math.hypot(moveF, moveR);
       const nx = (fwdX * (moveF / len) + rightX * (moveR / len)) * moveSpeed * dt;
       const nz = (fwdZ * (moveF / len) + rightZ * (moveR / len)) * moveSpeed * dt;
-      const [rx, rz] = this.resolveWallCollisions(this.playerPos.x + nx, this.playerPos.z + nz, 0.32);
-      this.playerPos.x = THREE.MathUtils.clamp(rx, 60.5, 114.0);
-      this.playerPos.z = THREE.MathUtils.clamp(rz, 4.0, 40.0);
+      const feetY = this.playerPos.y - this.eyeOffset;
+      const [rx, rz] = this.resolveWallCollisions(
+        this.playerPos.x + nx,
+        this.playerPos.z + nz,
+        0.32,
+        this.wallBoxes,
+        feetY
+      );
+      this.playerPos.x = THREE.MathUtils.clamp(rx, 285.0, 351.0);
+      this.playerPos.z = THREE.MathUtils.clamp(rz, -5.0, 42.0);
 
       if (this.playerGrounded) {
         this.walkBob += dt * (this.crouching ? 6.2 : sprinting ? 11.5 : 8.5);
@@ -4034,10 +4165,10 @@ export class SandAndSignalEngine {
         if (this.stepTimer <= 0) {
           this.stepTimer = this.crouching ? 0.58 : sprinting ? 0.31 : 0.44;
           const inside =
-            this.playerPos.x >= 83.0 &&
-            this.playerPos.x <= 105.0 &&
-            this.playerPos.z >= 9.0 &&
-            this.playerPos.z <= 25.0;
+            this.playerPos.x >= MAIN_MIN_X &&
+            this.playerPos.x <= MAIN_MAX_X &&
+            this.playerPos.z >= MAIN_MIN_Z &&
+            this.playerPos.z <= MAIN_MAX_Z;
           this.sound.playFootstep(!inside);
         }
       }
@@ -4046,11 +4177,11 @@ export class SandAndSignalEngine {
     }
 
     const insideMain =
-      this.playerPos.x >= 83.0 &&
-      this.playerPos.x <= 105.0 &&
-      this.playerPos.z >= 9.0 &&
-      this.playerPos.z <= 25.0;
-    const floorY = insideMain ? 2.49 : this.sampleMapHeight(this.playerPos.x, this.playerPos.z);
+      this.playerPos.x >= MAIN_MIN_X &&
+      this.playerPos.x <= MAIN_MAX_X &&
+      this.playerPos.z >= MAIN_MIN_Z &&
+      this.playerPos.z <= MAIN_MAX_Z;
+    const floorY = insideMain ? MAIN_FLOOR_Y : this.sampleMapHeight(this.playerPos.x, this.playerPos.z);
 
     // Jump gravity & landing physics
     if (!this.playerGrounded || this.playerVelY > 0) {
@@ -4341,13 +4472,17 @@ export class SandAndSignalEngine {
         label = 'GEAR';
       } else {
         objectiveText = 'Clear hostile infantry on the Berm';
-        if (this.playerPos.x >= 99.5) {
+        if (this.playerPos.x >= 335.0 && this.playerPos.z <= MAIN_MAX_Z) {
           targetPt = this.radioDoorPos;
           label = 'EXIT';
-        } else if (this.playerPos.z < 24.5 && this.playerPos.x >= 83.0) {
+        } else if (
+          this.playerPos.z < MAIN_MAX_Z - 0.2 &&
+          this.playerPos.x >= MAIN_MIN_X &&
+          this.playerPos.x <= MAIN_MAX_X
+        ) {
           targetPt = this.mainDoorPos;
           label = 'OUT';
-        } else if (this.playerPos.x > 69.0) {
+        } else if (this.playerPos.x > 304.0) {
           targetPt = this.bermRallyPos;
           label = 'BERM';
         }
