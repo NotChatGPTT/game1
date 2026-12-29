@@ -281,6 +281,171 @@ export class SoundEngine {
     osc.stop(now + 0.82);
   }
 
+  playRifleShot() {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Sharp supersonic muzzle crack
+    const crack = this.ctx.createBufferSource();
+    crack.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1650 + Math.random() * 250, now);
+    bp.frequency.exponentialRampToValueAtTime(420, now + 0.12);
+    bp.Q.value = 0.7;
+    const cGain = this.ctx.createGain();
+    cGain.gain.setValueAtTime(0.42, now);
+    cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    crack.connect(bp);
+    bp.connect(cGain);
+    cGain.connect(this.masterGain);
+    crack.start(now, Math.random() * 0.5, 0.18);
+
+    // Chest-thump breech punch
+    const thump = this.ctx.createOscillator();
+    const tGain = this.ctx.createGain();
+    thump.type = 'triangle';
+    thump.frequency.setValueAtTime(175, now);
+    thump.frequency.exponentialRampToValueAtTime(46, now + 0.08);
+    tGain.gain.setValueAtTime(0.34, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    thump.connect(tGain);
+    tGain.connect(this.masterGain);
+    thump.start(now);
+    thump.stop(now + 0.1);
+  }
+
+  playHitMarker(headshot: boolean) {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    if (headshot) {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1950, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.085);
+      gain.gain.setValueAtTime(0.22, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.11);
+    } else {
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(1120, now);
+      osc.frequency.exponentialRampToValueAtTime(460, now + 0.032);
+      gain.gain.setValueAtTime(0.09, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.045);
+    }
+  }
+
+  playReload() {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const clickAt = (offset: number, freq: number, dur: number, amp: number) => {
+      const src = this.ctx!.createBufferSource();
+      src.buffer = this.noiseBuffer!;
+      const f = this.ctx!.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.value = freq;
+      f.Q.value = 3.2;
+      const g = this.ctx!.createGain();
+      g.gain.setValueAtTime(amp, now + offset);
+      g.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
+      src.connect(f);
+      f.connect(g);
+      g.connect(this.masterGain!);
+      src.start(now + offset, Math.random() * 0.4, dur + 0.02);
+    };
+    clickAt(0.0, 920, 0.055, 0.14); // mag out
+    clickAt(0.55, 1320, 0.06, 0.18); // mag in
+    clickAt(0.95, 1780, 0.075, 0.2); // bolt rack
+  }
+
+  playGearPickup() {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(480, now + 0.09);
+    g.gain.setValueAtTime(0.14, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.14);
+
+    const n = this.ctx.createBufferSource();
+    n.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.value = 1400;
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.16, now + 0.08);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    n.connect(f);
+    f.connect(ng);
+    ng.connect(this.masterGain);
+    n.start(now + 0.08, 0.1, 0.16);
+  }
+
+  playFootstep(outdoor: boolean) {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.value = outdoor ? 520 + Math.random() * 140 : 280 + Math.random() * 90;
+    f.Q.value = outdoor ? 0.9 : 1.8;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(outdoor ? 0.07 : 0.085, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    src.connect(f);
+    f.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, Math.random() * 0.6, 0.09);
+  }
+
+  playPlayerHit(fatal = false) {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Heavy armor/chest thump
+    const sub = this.ctx.createOscillator();
+    const sGain = this.ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(fatal ? 130 : 155, now);
+    sub.frequency.exponentialRampToValueAtTime(34, now + (fatal ? 0.35 : 0.14));
+    sGain.gain.setValueAtTime(fatal ? 0.52 : 0.38, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + (fatal ? 0.38 : 0.16));
+    sub.connect(sGain);
+    sGain.connect(this.masterGain);
+    sub.start(now);
+    sub.stop(now + (fatal ? 0.4 : 0.18));
+
+    // Close ballistic snap
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = fatal ? 680 : 1250;
+    bp.Q.value = 1.0;
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.28, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    src.connect(bp);
+    bp.connect(nGain);
+    nGain.connect(this.masterGain);
+    src.start(now, Math.random() * 0.4, 0.12);
+  }
+
   dispose() {
     if (this.ctx) {
       void this.ctx.close();

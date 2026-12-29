@@ -5,7 +5,10 @@ export type GamePhase =
   | 'drone_play'
   | 'disembark'
   | 'vr_removing'
-  | 'bunker_end';
+  | 'command_room'
+  | 'berm_combat'
+  | 'prologue_cleared'
+  | 'player_dead';
 
 export interface TargetProjection {
   id: number;
@@ -23,6 +26,14 @@ export interface ReticleProjection {
   y: number; // viewport 0..1
   worldDistance: number;
   lockedTargetId: number | null;
+}
+
+export interface WaypointProjection {
+  visible: boolean;
+  x: number; // viewport 0..1
+  y: number; // viewport 0..1
+  distance: number;
+  label: string;
 }
 
 export interface HudSnapshot {
@@ -53,6 +64,35 @@ export interface HudSnapshot {
   targets: TargetProjection[];
   reticle: ReticleProjection;
   elapsed: number;
+  mapLoaded: boolean;
+  mapError: string | null;
+  // Command room & on-foot Berm combat
+  hasGear: boolean;
+  interactPrompt: string;
+  rifleAmmo: number;
+  rifleMagSize: number;
+  reloading: boolean;
+  ads: boolean;
+  pointerLocked: boolean;
+  enemiesAlive: number;
+  enemiesTotal: number;
+  headshots: number;
+  hitMarker: 'none' | 'body' | 'head';
+  droneRearmSec: number;
+  objectiveText: string;
+  waypoint: WaypointProjection;
+  // Player HP & enemy KA rifle damage
+  playerHp: number;
+  playerMaxHp: number;
+  damageFlash: number; // 0..1
+  lastHitWeapon: string;
+  enemyWeaponName: string;
+  // MW2-style Predator guided missile camera state
+  missileActive: boolean;
+  missileBoosting: boolean;
+  missileImpactHold: boolean;
+  missileTti: number; // seconds to impact
+  missileStaticBurst: number; // 0..1 brief feed cut static
 }
 
 export const INTRO_CARDS = {
@@ -77,15 +117,15 @@ export const INITIAL_HUD_SNAPSHOT: HudSnapshot = {
   destroyedCount: 0,
   totalTargets: 7,
   closestDistance: 185,
-  altitude: 38,
-  speed: 0,
-  heading: 180,
+  altitude: 78,
+  speed: 14,
+  heading: 270,
   droneLat: 26.4182,
   droneLon: -13.1945,
   batteryVolts: 16.4,
   linkDbm: -61,
   rollDeg: 0,
-  pitchDeg: -14,
+  pitchDeg: -52,
   flashExposure: 0,
   thermal: false,
   cameraMode: 'fpv',
@@ -103,4 +143,36 @@ export const INITIAL_HUD_SNAPSHOT: HudSnapshot = {
     lockedTargetId: null,
   },
   elapsed: 0,
+  mapLoaded: false,
+  mapError: null,
+  hasGear: false,
+  interactPrompt: '',
+  rifleAmmo: 30,
+  rifleMagSize: 30,
+  reloading: false,
+  ads: false,
+  pointerLocked: false,
+  enemiesAlive: 0,
+  enemiesTotal: 0,
+  headshots: 0,
+  hitMarker: 'none',
+  droneRearmSec: 120,
+  objectiveText: '',
+  waypoint: {
+    visible: false,
+    x: 0.5,
+    y: 0.5,
+    distance: 0,
+    label: '',
+  },
+  playerHp: 100,
+  playerMaxHp: 100,
+  damageFlash: 0,
+  lastHitWeapon: '',
+  enemyWeaponName: 'KA',
+  missileActive: false,
+  missileBoosting: false,
+  missileImpactHold: false,
+  missileTti: 0,
+  missileStaticBurst: 0,
 };

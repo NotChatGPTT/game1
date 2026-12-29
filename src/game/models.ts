@@ -29,6 +29,21 @@ export interface SoldierRig {
   rightLeg: THREE.Mesh;
   torso: THREE.Group;
   muzzleFlash: THREE.Mesh;
+  headHit: THREE.Mesh;
+  bodyHit: THREE.Mesh;
+  bodyMaterials: THREE.MeshStandardMaterial[];
+}
+
+export interface RifleViewModel {
+  group: THREE.Group;
+  muzzleAnchor: THREE.Object3D;
+  muzzleFlash: THREE.Mesh;
+}
+
+export interface DeskGearProps {
+  group: THREE.Group;
+  vrHeadset: THREE.Group;
+  rifle: THREE.Group;
 }
 
 export interface OutpostRig {
@@ -495,7 +510,7 @@ export function createHostileSoldier(seed: number): SoldierRig {
   plate.position.y = 0.32;
   torso.add(plate);
 
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 10), scarfMat);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.145, 10, 10), scarfMat);
   head.position.y = 0.7;
   head.castShadow = true;
   torso.add(head);
@@ -517,8 +532,179 @@ export function createHostileSoldier(seed: number): SoldierRig {
   muzzleFlash.visible = false;
   torso.add(muzzleFlash);
 
+  // Explicit raycast hit volumes for 1-shot headshot / 3-shot body shot accuracy
+  const hitMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+  const headHit = new THREE.Mesh(new THREE.SphereGeometry(0.28, 8, 8), hitMat);
+  headHit.position.set(0, 0.72, 0);
+  torso.add(headHit);
+
+  const bodyHit = new THREE.Mesh(new THREE.BoxGeometry(0.68, 1.38, 0.56), hitMat);
+  bodyHit.position.set(0, -0.05, 0);
+  torso.add(bodyHit);
+
   group.add(torso);
-  return { group, leftLeg, rightLeg, torso, muzzleFlash };
+  return {
+    group,
+    leftLeg,
+    rightLeg,
+    torso,
+    muzzleFlash,
+    headHit,
+    bodyHit,
+    bodyMaterials: [gearMat, vestMat, scarfMat],
+  };
+}
+
+/** Realistic matte-parkerized assault rifle viewmodel attached to the FPS camera */
+export function createFirstPersonRifle(): RifleViewModel {
+  const group = new THREE.Group();
+
+  const receiverMat = new THREE.MeshStandardMaterial({
+    color: 0x26282a,
+    roughness: 0.42,
+    metalness: 0.72,
+  });
+  const polymerMat = new THREE.MeshStandardMaterial({
+    color: 0x1d1e20,
+    roughness: 0.78,
+    metalness: 0.12,
+  });
+  const fdeMat = new THREE.MeshStandardMaterial({
+    color: 0x6b5f4c,
+    roughness: 0.76,
+    metalness: 0.15,
+  });
+  const steelMat = new THREE.MeshStandardMaterial({
+    color: 0x3b3d40,
+    roughness: 0.35,
+    metalness: 0.85,
+  });
+
+  // Receiver & upper picatinny rail (nose points down -Z)
+  const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.088, 0.34), receiverMat);
+  group.add(receiver);
+  const rail = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.014, 0.48), steelMat);
+  rail.position.set(0, 0.05, -0.08);
+  group.add(rail);
+
+  // Handguard (flat dark earth tactical shroud)
+  const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.068, 0.3), fdeMat);
+  handguard.position.set(0, 0.008, -0.32);
+  group.add(handguard);
+
+  // Barrel & muzzle brake
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.013, 0.28, 8), steelMat);
+  barrel.rotation.x = Math.PI / 2;
+  barrel.position.set(0, 0.016, -0.58);
+  group.add(barrel);
+  const brake = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.045, 8), receiverMat);
+  brake.rotation.x = Math.PI / 2;
+  brake.position.set(0, 0.016, -0.71);
+  group.add(brake);
+
+  // Holographic sight housing + subtle crisp red dot
+  const opticFrame = new THREE.Group();
+  opticFrame.position.set(0, 0.085, -0.02);
+  const opticBase = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.018, 0.095), receiverMat);
+  opticFrame.add(opticBase);
+  for (const s of [-1, 1]) {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.042, 0.062), polymerMat);
+    wall.position.set(s * 0.019, 0.026, 0);
+    opticFrame.add(wall);
+  }
+  const opticTop = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.006, 0.062), polymerMat);
+  opticTop.position.set(0, 0.048, 0);
+  opticFrame.add(opticTop);
+  const dot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.0028, 6, 6),
+    new THREE.MeshBasicMaterial({ color: 0xff3b24 })
+  );
+  dot.position.set(0, 0.028, -0.01);
+  opticFrame.add(dot);
+  group.add(opticFrame);
+
+  // Curved magazine & pistol grip & stock
+  const mag = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.16, 0.056), polymerMat);
+  mag.position.set(0, -0.105, -0.11);
+  mag.rotation.x = 0.22;
+  group.add(mag);
+
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.11, 0.044), polymerMat);
+  grip.position.set(0, -0.085, 0.075);
+  grip.rotation.x = -0.3;
+  group.add(grip);
+
+  const stock = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.095, 0.22), fdeMat);
+  stock.position.set(0, -0.008, 0.26);
+  group.add(stock);
+
+  // Support gloved hand gripping handguard
+  const gloveMat = new THREE.MeshStandardMaterial({ color: 0x3b352c, roughness: 0.9 });
+  const leftHand = new THREE.Mesh(new THREE.BoxGeometry(0.064, 0.055, 0.12), gloveMat);
+  leftHand.position.set(-0.022, -0.024, -0.27);
+  leftHand.rotation.z = 0.2;
+  group.add(leftHand);
+
+  const muzzleAnchor = new THREE.Object3D();
+  muzzleAnchor.position.set(0, 0.016, -0.74);
+  group.add(muzzleAnchor);
+
+  const muzzleFlash = new THREE.Mesh(
+    new THREE.ConeGeometry(0.065, 0.24, 6),
+    new THREE.MeshBasicMaterial({
+      color: 0xffd27a,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    })
+  );
+  muzzleFlash.rotation.x = -Math.PI / 2;
+  muzzleFlash.position.set(0, 0.016, -0.82);
+  muzzleFlash.visible = false;
+  group.add(muzzleFlash);
+
+  return { group, muzzleAnchor, muzzleFlash };
+}
+
+/** VR goggles + service rifle resting on the Radio/Server room desk */
+export function createDeskGearProps(): DeskGearProps {
+  const group = new THREE.Group();
+
+  const vrHeadset = new THREE.Group();
+  vrHeadset.position.set(-0.48, 0.06, 0.02);
+  vrHeadset.rotation.y = 0.35;
+  const body = new THREE.Mesh(
+    new THREE.BoxGeometry(0.24, 0.11, 0.15),
+    new THREE.MeshStandardMaterial({ color: 0x1e2022, roughness: 0.48, metalness: 0.35 })
+  );
+  vrHeadset.add(body);
+  const strap = new THREE.Mesh(
+    new THREE.TorusGeometry(0.115, 0.014, 6, 16, Math.PI * 1.25),
+    new THREE.MeshStandardMaterial({ color: 0x2f2f2e, roughness: 0.85 })
+  );
+  strap.rotation.x = Math.PI / 2;
+  strap.rotation.z = -Math.PI * 0.12;
+  strap.position.set(0, 0, -0.04);
+  vrHeadset.add(strap);
+  const led = new THREE.Mesh(
+    new THREE.SphereGeometry(0.01, 6, 6),
+    new THREE.MeshBasicMaterial({ color: 0xffaa33 })
+  );
+  led.position.set(0.08, 0.02, 0.08);
+  vrHeadset.add(led);
+  group.add(vrHeadset);
+
+  const rifle = createFirstPersonRifle().group;
+  rifle.position.set(0.32, 0.055, -0.04);
+  rifle.rotation.set(0, -Math.PI / 2 + 0.18, Math.PI / 2);
+  rifle.scale.setScalar(1.05);
+  group.add(rifle);
+
+  return { group, vrHeadset, rifle };
 }
 
 /** Realistic Moroccan Southern Wall outpost, HESCO bastions, concertina wire, tire tracks, desert rocks/scrub & bunker interior */

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -8,24 +9,21 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { SoundEngine } from './audio';
 import {
   createBattleDrone,
+  createDeskGearProps,
+  createFirstPersonRifle,
   createHostileSoldier,
   createOutpostStructures,
   createTechnicalTruck,
+  DeskGearProps,
   DroneRig,
   OutpostRig,
+  RifleViewModel,
   SoldierRig,
   TechnicalRig,
 } from './models';
-import {
-  BERM_Z,
-  groundHeightAt,
-  groundNormalAt,
-  MAX_DRONE_Z,
-  MIN_DRONE_Z,
-  PLAY_HALF_WIDTH,
-} from './terrain';
+import { groundHeightAt, groundNormalAt } from './terrain';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
-import { GamePhase, HudSnapshot, TargetProjection } from './types';
+import { GamePhase, HudSnapshot, TargetProjection, WaypointProjection } from './types';
 
 /**
  * Gritty military optics & Modern Warfare bleach-bypass film post-process shader.
@@ -96,9 +94,8 @@ const TacticalOpticsShader = {
 
       // Gritty Modern Warfare bleach-bypass desaturation & cool-slate shadow split
       float lum = dot(col, vec3(0.299, 0.587, 0.114));
-      col = mix(vec3(lum), col, 0.62);
+      col = mix(vec3(lum), col, 0.64);
       col = mix(col * vec3(0.94, 0.96, 1.0), col * vec3(1.02, 1.0, 0.96), smoothstep(0.22, 0.78, lum));
-      // Crisp filmic S-curve contrast without crushing detail
       col = clamp((col - 0.5) * 1.12 + 0.49, 0.0, 1.0);
 
       // Optional white-hot FLIR thermal mode
@@ -131,8 +128,8 @@ interface TechnicalState {
   yaw: number;
   baseSpeed: number;
   speed: number;
-  stopZ: number;
-  lateralTargetX: number;
+  stopX: number;
+  lateralTargetZ: number;
   destroyed: boolean;
   disembarked: boolean;
   dustTimer: number;
@@ -143,6 +140,7 @@ interface TechnicalState {
 }
 
 interface SoldierState {
+  id: number;
   rig: SoldierRig;
   pos: THREE.Vector3;
   targetPos: THREE.Vector3;
@@ -151,6 +149,21 @@ interface SoldierState {
   arrived: boolean;
   fireCooldown: number;
   flashTimer: number;
+  hp: number;
+  dead: boolean;
+  deathProgress: number;
+  flinchTimer: number;
+  onBerm: boolean;
+  origColors: THREE.Color[];
+}
+
+interface WallBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
 }
 
 interface MissileState {
@@ -188,6 +201,8 @@ interface TracerState {
   vel: THREE.Vector3;
   age: number;
   maxAge: number;
+  hitSolid: boolean;
+  stopPos: THREE.Vector3;
 }
 
 // Pre-allocated scratch math helpers (zero GC inside render loop)
@@ -202,6 +217,14 @@ const _normalArr: [number, number, number] = [0, 1, 0];
 
 const MAX_PARTICLES = 180;
 const INITIAL_AMMO = 3;
+const MAP_GLB_URL = '/src/assets/map.glb';
+
+// World bounds for the custom map.glb (Berm runs North–South at X ≈ 54..60, Outpost East +X, Desert West -X)
+const MAP_MIN_DRONE_X = -102;
+const MAP_MAX_DRONE_X = 108;
+const MAP_MIN_DRONE_Z = -22;
+const MAP_MAX_DRONE_Z = 94;
+const BERM_CREST_X = 56.2;
 
 export class SandAndSignalEngine {
   private container: HTMLElement;
@@ -214,6 +237,7 @@ export class SandAndSignalEngine {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private textures: ProceduralTextureSet;
+  private extraTextures: THREE.Texture[] = [];
   private sound: SoundEngine;
 
   private sunLight: THREE.DirectionalLight;
@@ -225,7 +249,36 @@ export class SandAndSignalEngine {
   private fog: THREE.FogExp2;
 
   private drone: DroneRig;
-  private outpost: OutpostRig;
+  private customMapRoot: THREE.Group | null = null;
+  private groundMeshes: THREE.Object3D[] = [];
+  private heightGrid: Float32Array | null = null;
+  private readonly heightGridRes = 128;
+  private readonly heightGridMin = -120;
+  private readonly heightGridMax = 120;
+  private deckBoxes: THREE.Box3[] = [];
+  private mapLoaded = false;
+  private mapError: string | null = null;
+  private usingCustomMap = false;
+
+  // Fallback procedural outpost (only mounted if map.glb fails to load)
+  private fallbackTerrain: THREE.Mesh | null = null;
+  private fallbackOutpost: OutpostRig | null = null;
+
+  // Dynamic map accents (flag, beacons, shelter emergency glow)
+  private mapAccentsGroup: THREE.Group | null = null;
+  private flagMesh: THREE.Mesh | null = null;
+  private flagBaseZ: Float32Array | null = null;
+  private beaconLights: THREE.PointLight[] = [];
+  private shelterRedLight: THREE.PointLight | null = null;
+  private deskProps: DeskGearProps | null = null;
+  private rifleVm: RifleViewModel | null = null;
+  private rifleLight: THREE.PointLight | null = null;
+  private wallBoxes: WallBox[] = [];
+  private readonly radioDeskPos = new THREE.Vector3(102.0, 3.27, 21.9);
+  private readonly mainDoorPos = new THREE.Vector3(94.0, 3.4, 24.85);
+  private readonly radioDoorPos = new THREE.Vector3(99.2, 3.4, 21.55);
+  private readonly bermRallyPos = new THREE.Vector3(64.0, 3.2, 20.0);
+
   private technicals: TechnicalState[] = [];
   private soldiers: SoldierState[] = [];
   private missiles: MissileState[] = [];
@@ -251,12 +304,65 @@ export class SandAndSignalEngine {
   private batteryVolts = 16.4;
   private flashExposure = 0;
 
-  // Drone kinematics
-  private dronePos = new THREE.Vector3(0, 38, 28);
+  // On-foot player & rifle state (Server/Command room -> Berm combat)
+  private playerPos = new THREE.Vector3(102.0, 4.15, 20.15);
+  private playerYaw = Math.PI; // PI faces South (+Z) at Radio Desk
+  private playerPitch = -0.16;
+  private hasGear = false;
+  private rifleAmmo = 30;
+  private readonly rifleMagSize = 30;
+  private reloading = false;
+  private reloadTimer = 0;
+  private adsHeld = false;
+  private adsToggle = false;
+  private adsBlend = 0;
+  private fireCooldown = 0;
+  private rifleRecoil = 0;
+  private rifleFlashTimer = 0;
+  private walkBob = 0;
+  private stepTimer = 0;
+  private pointerLocked = false;
+  private hitMarker: 'none' | 'body' | 'head' = 'none';
+  private hitMarkerTimer = 0;
+  private interactPrompt = '';
+  private headshots = 0;
+  private enemiesTotal = 0;
+  private droneRearmSec = 120;
+  private combatStarted = false;
+  private playerHp = 100;
+  private readonly playerMaxHp = 100;
+  private readonly kaDamage = 25; // 4 hits from enemy KA rifles kill the player
+  private damageFlash = 0;
+  private lastHitWeapon = '';
+  private playerMoving = false;
+  private playerSprinting = false;
+  private losExposedTime = 0;
+  private playerJumpY = 0;
+  private playerVelY = 0;
+  private playerGrounded = true;
+  private crouching = false;
+  private eyeOffset = 1.66;
+  private leanOffset = 0;
+  private leanRoll = 0;
+  private peekUpOffset = 0;
+
+  // Drone kinematics (autonomous high-altitude loiter + MW2 Predator missile cam)
+  private dronePos = new THREE.Vector3(-4, 78, 18);
   private droneVel = new THREE.Vector3();
-  private droneYaw = 0; // 0 faces South (+Z)
-  private dronePitch = 0;
+  private droneYaw = 0;
+  private dronePitch = -0.82;
   private droneRoll = 0;
+  private loiterAngle = 0.2;
+  private camLookTarget = new THREE.Vector3(-18, 3, 20);
+  private activeMissile: MissileState | null = null;
+  private missileBoosting = false;
+  private missileSpeed = 30;
+  private missileTti = 0;
+  private impactHoldTimer = 0;
+  private impactHoldPos = new THREE.Vector3();
+  private impactHoldTarget = new THREE.Vector3();
+  private missileStaticBurst = 0;
+  private boostHeldMouse = false;
   private cameraShake = 0;
 
   // Input state
@@ -264,12 +370,9 @@ export class SandAndSignalEngine {
   private pointerNdc = new THREE.Vector2(0, -0.06);
   private pointerViewport = { x: 0.5, y: 0.53 };
   private raycaster = new THREE.Raycaster();
-  private terrainMesh!: THREE.Mesh;
-  private aimWorldPoint = new THREE.Vector3(0, 0, 140);
+  private aimWorldPoint = new THREE.Vector3(-42, 3.5, 18);
   private lockedTargetId: number | null = null;
   private prevLockedId: number | null = null;
-  private bunkerLookYaw = 0;
-  private bunkerLookPitch = 0;
   private draggingLook = false;
   private lastDragX = 0;
   private lastDragY = 0;
@@ -280,9 +383,6 @@ export class SandAndSignalEngine {
   private lastTimestamp = 0;
   private hudEmitAccum = 0;
   private skyMat!: THREE.ShaderMaterial;
-
-  // Flag geometry original Z positions for wind wave
-  private flagBaseZ: Float32Array;
 
   constructor(
     container: HTMLElement,
@@ -312,7 +412,7 @@ export class SandAndSignalEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.94;
+    this.renderer.toneMappingExposure = 0.96;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     );
@@ -322,12 +422,23 @@ export class SandAndSignalEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.fog = new THREE.FogExp2(0x8e8980, 0.0041);
+    this.fog = new THREE.FogExp2(0x8e8980, 0.0038);
     this.scene.fog = this.fog;
     this.scene.background = new THREE.Color(0x8e8980);
 
-    this.camera = new THREE.PerspectiveCamera(72, width / height, 0.25, 1100);
-    this.camera.position.set(0, 44, 4);
+    this.camera = new THREE.PerspectiveCamera(72, width / height, 0.08, 1100);
+    this.camera.rotation.order = 'YXZ';
+    this.camera.position.set(106, 28, 48);
+    this.scene.add(this.camera);
+
+    // First-person rifle viewmodel attached directly to camera (hidden until picked up)
+    this.rifleVm = createFirstPersonRifle();
+    this.rifleVm.group.visible = false;
+    this.rifleVm.group.position.set(0.21, -0.19, -0.34);
+    this.camera.add(this.rifleVm.group);
+    this.rifleLight = new THREE.PointLight(0xffb85c, 0, 12, 1.8);
+    this.rifleLight.position.set(0.05, 0.05, -0.8);
+    this.camera.add(this.rifleLight);
 
     // Studio RoomEnvironment reflection map on every device
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -337,28 +448,28 @@ export class SandAndSignalEngine {
     this.textures = createProceduralTextures(this.renderer);
     this.sound = new SoundEngine();
 
-    // Harsh gritty overcast dusk warfare lighting (high contrast shadows, desaturated cool sky)
-    this.hemiLight = new THREE.HemisphereLight(0x7c8a96, 0x3b352c, 0.72);
+    // Harsh gritty overcast dusk warfare lighting (low directional sun from West-Southwest raking the dunes & Berm)
+    this.hemiLight = new THREE.HemisphereLight(0x7c8a96, 0x3b352c, 0.78);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xe5ddd2, 2.25);
-    this.sunLight.position.set(-130, 62, 85);
+    this.sunLight = new THREE.DirectionalLight(0xe6ddd0, 2.35);
+    this.sunLight.position.set(-135, 68, 95);
     if (!this.isSoftwareGl) {
       this.sunLight.castShadow = true;
       this.sunLight.shadow.mapSize.set(2048, 2048);
       this.sunLight.shadow.camera.near = 20;
       this.sunLight.shadow.camera.far = 420;
-      this.sunLight.shadow.camera.left = -160;
-      this.sunLight.shadow.camera.right = 160;
-      this.sunLight.shadow.camera.top = 190;
-      this.sunLight.shadow.camera.bottom = -130;
+      this.sunLight.shadow.camera.left = -150;
+      this.sunLight.shadow.camera.right = 150;
+      this.sunLight.shadow.camera.top = 150;
+      this.sunLight.shadow.camera.bottom = -150;
       this.sunLight.shadow.bias = -0.0005;
-      this.sunLight.shadow.normalBias = 0.05;
+      this.sunLight.shadow.normalBias = 0.06;
     }
     this.scene.add(this.sunLight);
 
-    const rimLight = new THREE.DirectionalLight(0x748594, 0.45);
-    rimLight.position.set(95, 38, -125);
+    const rimLight = new THREE.DirectionalLight(0x748594, 0.48);
+    rimLight.position.set(125, 42, -105);
     this.scene.add(rimLight);
 
     // Dynamic transient blast light illuminating desert dunes & wrecks on impact
@@ -368,45 +479,638 @@ export class SandAndSignalEngine {
     this.skyMesh = this.buildSkyDome();
     this.scene.add(this.skyMesh);
 
-    this.buildTerrain();
-    this.outpost = createOutpostStructures(this.textures, this.isSoftwareGl);
-    this.scene.add(this.outpost.group);
-
-    // Cache flag vertices for smooth desert wind ripple
-    const flagAttr = this.outpost.flagMesh.geometry.attributes.position;
-    this.flagBaseZ = new Float32Array(flagAttr.count);
-    for (let i = 0; i < flagAttr.count; i++) {
-      this.flagBaseZ[i] = flagAttr.getZ(i);
-    }
-
     this.drone = createBattleDrone();
     this.drone.group.position.copy(this.dronePos);
     this.scene.add(this.drone.group);
 
     this.initParticlePool();
-    this.spawnConvoy();
 
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(width, height),
-        0.46,
-        0.38,
+        0.44,
+        0.36,
         0.82
       );
       this.composer.addPass(this.bloomPass);
       this.opticsPass = new ShaderPass(TacticalOpticsShader);
       this.composer.addPass(this.opticsPass);
       this.composer.addPass(new OutputPass());
-      this.renderer.compile(this.scene, this.camera);
     }
 
     this.bindEvents();
+    this.loadCustomMap();
     this.emitHud();
 
     this.lastTimestamp = performance.now();
     this.scheduleNextFrame();
+  }
+
+  private cloneTex(source: THREE.CanvasTexture, repeatX: number, repeatY: number): THREE.CanvasTexture {
+    const tex = source.clone();
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+    tex.needsUpdate = true;
+    this.extraTextures.push(tex);
+    return tex;
+  }
+
+  private ensurePlanarUvs(mesh: THREE.Mesh, tileMeters: number) {
+    const geo = mesh.geometry;
+    if (!geo || geo.attributes.uv) return;
+    const pos = geo.attributes.position;
+    if (!pos) return;
+    mesh.updateWorldMatrix(true, false);
+    const matWorld = mesh.matrixWorld;
+    const uvs = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      _v1.fromBufferAttribute(pos, i).applyMatrix4(matWorld);
+      uvs[i * 2] = _v1.x / tileMeters;
+      uvs[i * 2 + 1] = _v1.z / tileMeters;
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+
+  private buildMappedMaterial(
+    name: string,
+    texPool: {
+      sandAlbedo: THREE.CanvasTexture;
+      sandBump: THREE.CanvasTexture;
+      sandRough: THREE.CanvasTexture;
+      concreteAlbedo: THREE.CanvasTexture;
+      concreteRough: THREE.CanvasTexture;
+      sandbagAlbedo: THREE.CanvasTexture;
+      metalDustyAlbedo: THREE.CanvasTexture;
+    }
+  ): THREE.MeshStandardMaterial {
+    const lower = name.toLowerCase();
+
+    if (lower.includes('sun bleached') || lower.includes('outpost concrete')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.concreteAlbedo,
+        roughnessMap: texPool.concreteRough,
+        color: 0xb2a99c,
+        roughness: 0.94,
+        metalness: 0.02,
+        envMapIntensity: 0.48,
+      });
+    }
+    if (lower.includes('darker repaired')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.concreteAlbedo,
+        roughnessMap: texPool.concreteRough,
+        color: 0x6d665d,
+        roughness: 0.96,
+        metalness: 0.02,
+        envMapIntensity: 0.45,
+      });
+    }
+    if (lower.includes('bridge deck')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.concreteAlbedo,
+        roughnessMap: texPool.concreteRough,
+        color: 0x827a6f,
+        roughness: 0.93,
+        metalness: 0.03,
+        envMapIntensity: 0.48,
+      });
+    }
+    if (lower.includes('timber')) {
+      return new THREE.MeshStandardMaterial({
+        color: 0x5c4634,
+        roughness: 0.85,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
+    if (lower.includes('utility blue')) {
+      return new THREE.MeshStandardMaterial({
+        color: 0x465b6c,
+        roughness: 0.72,
+        metalness: 0.16,
+        envMapIntensity: 0.65,
+      });
+    }
+    if (lower.includes('hamada') || lower.includes('gravel')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.42,
+        roughnessMap: texPool.sandRough,
+        color: 0x6a6055,
+        roughness: 0.97,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
+    if (lower.includes('canvas') || lower.includes('bedding')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandbagAlbedo,
+        color: 0x9f8f74,
+        roughness: 0.94,
+        metalness: 0.02,
+        side: THREE.DoubleSide,
+        envMapIntensity: 0.45,
+      });
+    }
+    if (lower.includes('utility metal')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.metalDustyAlbedo,
+        color: 0x706b61,
+        roughness: 0.58,
+        metalness: 0.44,
+        envMapIntensity: 0.85,
+      });
+    }
+    if (lower.includes('rock')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.6,
+        roughnessMap: texPool.sandRough,
+        color: 0x6f5848,
+        roughness: 0.95,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
+    if (lower.includes('service track')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.22,
+        color: 0x8e816e,
+        roughness: 0.96,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
+    if (lower.includes('dry wadi')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.25,
+        color: 0xb8ac98,
+        roughness: 0.96,
+        metalness: 0.02,
+        envMapIntensity: 0.45,
+      });
+    }
+    if (lower.includes('shrub')) {
+      return new THREE.MeshStandardMaterial({
+        color: 0x4d513b,
+        roughness: 0.96,
+        metalness: 0.0,
+        side: THREE.DoubleSide,
+        envMapIntensity: 0.35,
+      });
+    }
+    if (lower.includes('berm')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.4,
+        roughnessMap: texPool.sandRough,
+        color: 0x9c876c,
+        roughness: 0.96,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
+    return new THREE.MeshStandardMaterial({
+      map: texPool.sandAlbedo,
+      bumpMap: texPool.sandBump,
+      bumpScale: 0.46,
+      roughnessMap: texPool.sandRough,
+      color: 0xb19d83,
+      roughness: 0.98,
+      metalness: 0.02,
+      envMapIntensity: 0.45,
+    });
+  }
+
+  private bakeHeightField(terrainMeshes: THREE.Mesh[], deckMeshes: THREE.Mesh[]) {
+    const res = this.heightGridRes;
+    const stride = res + 1;
+    const min = this.heightGridMin;
+    const max = this.heightGridMax;
+    const span = max - min;
+    const grid = new Float32Array(stride * stride);
+    grid.fill(-1e9);
+
+    for (const mesh of terrainMeshes) {
+      const pos = mesh.geometry?.attributes?.position;
+      if (!pos) continue;
+      mesh.updateWorldMatrix(true, false);
+      const mw = mesh.matrixWorld;
+      const count = pos.count;
+      for (let i = 0; i < count; i++) {
+        _v1.fromBufferAttribute(pos, i).applyMatrix4(mw);
+        const fx = ((_v1.x - min) / span) * res;
+        const fz = ((_v1.z - min) / span) * res;
+        const ix = Math.round(fx);
+        const iz = Math.round(fz);
+        if (ix >= 0 && ix <= res && iz >= 0 && iz <= res) {
+          const idx = iz * stride + ix;
+          if (_v1.y > grid[idx]) grid[idx] = _v1.y;
+        }
+      }
+    }
+
+    // Fill any sparse/unhit grid cells via fast horizontal/vertical neighbor passes
+    for (let pass = 0; pass < 3; pass++) {
+      for (let iz = 0; iz <= res; iz++) {
+        for (let ix = 0; ix <= res; ix++) {
+          const idx = iz * stride + ix;
+          if (grid[idx] > -1e8) continue;
+          let sum = 0;
+          let cnt = 0;
+          if (ix > 0 && grid[idx - 1] > -1e8) { sum += grid[idx - 1]; cnt++; }
+          if (ix < res && grid[idx + 1] > -1e8) { sum += grid[idx + 1]; cnt++; }
+          if (iz > 0 && grid[idx - stride] > -1e8) { sum += grid[idx - stride]; cnt++; }
+          if (iz < res && grid[idx + stride] > -1e8) { sum += grid[idx + stride]; cnt++; }
+          if (cnt > 0) grid[idx] = sum / cnt;
+        }
+      }
+    }
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] <= -1e8) grid[i] = 2.0;
+    }
+
+    this.heightGrid = grid;
+    this.deckBoxes = deckMeshes.map((m) => {
+      m.updateWorldMatrix(true, false);
+      return new THREE.Box3().setFromObject(m);
+    });
+  }
+
+  private loadCustomMap() {
+    const loader = new GLTFLoader();
+    loader.load(
+      MAP_GLB_URL,
+      (gltf) => {
+        if (this.disposed) return;
+
+        const root = gltf.scene;
+        this.customMapRoot = root;
+        this.usingCustomMap = true;
+        this.groundMeshes = [];
+
+        // Share 1 tiled clone per texture type across all 14 Blender materials (instead of 70+ GPU uploads)
+        const texPool = {
+          sandAlbedo: this.cloneTex(this.textures.sandAlbedo, 1, 1),
+          sandBump: this.cloneTex(this.textures.sandBump, 1, 1),
+          sandRough: this.cloneTex(this.textures.sandRough, 1, 1),
+          concreteAlbedo: this.cloneTex(this.textures.concreteAlbedo, 1, 1),
+          concreteRough: this.cloneTex(this.textures.concreteRough, 1, 1),
+          sandbagAlbedo: this.cloneTex(this.textures.sandbagAlbedo, 1, 1),
+          metalDustyAlbedo: this.cloneTex(this.textures.metalDustyAlbedo, 1, 1),
+        };
+
+        const matCache = new Map<string, THREE.MeshStandardMaterial>();
+        const getMaterial = (orig: THREE.Material | undefined): THREE.MeshStandardMaterial => {
+          const key = orig?.name || 'Sand - warm ochre and golden grains.002';
+          let cached = matCache.get(key);
+          if (!cached) {
+            cached = this.buildMappedMaterial(key, texPool);
+            matCache.set(key, cached);
+          }
+          return cached;
+        };
+
+        const terrainMeshesForBake: THREE.Mesh[] = [];
+        const deckMeshesForBake: THREE.Mesh[] = [];
+
+        let wallMatForDoorway: THREE.MeshStandardMaterial | null = null;
+        root.traverse((obj) => {
+          if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
+          const mesh = obj as THREE.Mesh;
+          const meshName = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
+          const isTerrainSurface = /terrain|berm|wadi|track/i.test(meshName);
+          const isDeckLike = /bridge deck|compacted yard apron|compacted-earth pad/i.test(meshName);
+
+          // Hide static closed doors & swap solid Service room partition for one with a real open doorway
+          if (/service room partition/i.test(meshName)) {
+            mesh.visible = false;
+            wallMatForDoorway = getMaterial(Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
+            return;
+          }
+          if (/radio room door panel|main entrance steel door/i.test(meshName)) {
+            mesh.visible = false;
+            return;
+          }
+
+          // Generate seamless world-space planar UVs for meshes Blender exported without TEXCOORD_0
+          if (!mesh.geometry.attributes.uv) {
+            this.ensurePlanarUvs(mesh, isTerrainSurface ? 22 : 8);
+          }
+
+          if (Array.isArray(mesh.material)) {
+            mesh.material = mesh.material.map((m) => getMaterial(m));
+          } else {
+            mesh.material = getMaterial(mesh.material);
+          }
+
+          mesh.receiveShadow = !this.isSoftwareGl;
+          mesh.castShadow = !this.isSoftwareGl && !/terrain|berm|wadi|track|apron/i.test(meshName);
+
+          if (isTerrainSurface) {
+            terrainMeshesForBake.push(mesh);
+            this.groundMeshes.push(mesh);
+          } else if (isDeckLike) {
+            deckMeshesForBake.push(mesh);
+            this.groundMeshes.push(mesh);
+          }
+        });
+
+        this.scene.add(root);
+        root.updateMatrixWorld(true);
+        this.bakeHeightField(terrainMeshesForBake, deckMeshesForBake);
+
+        this.buildMapAccents(wallMatForDoorway);
+        this.buildBuildingColliders();
+        this.spawnConvoy();
+
+        if (!this.isSoftwareGl) {
+          this.renderer.compile(this.scene, this.camera);
+        }
+
+        this.mapLoaded = true;
+        this.mapError = null;
+        this.emitHud();
+      },
+      undefined,
+      (err) => {
+        if (this.disposed) return;
+        console.warn('Could not load /src/assets/map.glb, using procedural terrain fallback.', err);
+        this.mapError = 'Using fallback terrain';
+        this.buildFallbackScene();
+        this.spawnConvoy();
+        this.mapLoaded = true;
+        this.emitHud();
+      }
+    );
+  }
+
+  private buildBuildingColliders() {
+    // Accurate 3D AABB wall collision matching Main Building in map.glb
+    // Leaves wide open doorways at Radio Room (X=99.2, Z=[20.5,22.6]) and Main Entrance (Z=24.86, X=[92.3,95.7])
+    this.wallBoxes = [
+      { minX: 82.8, maxX: 105.2, minY: 2.0, maxY: 5.75, minZ: 8.8, maxZ: 9.5 }, // North exterior
+      { minX: 104.5, maxX: 105.2, minY: 2.0, maxY: 5.75, minZ: 8.8, maxZ: 25.2 }, // East exterior
+      { minX: 82.8, maxX: 83.5, minY: 2.0, maxY: 5.75, minZ: 8.8, maxZ: 25.2 }, // West exterior
+      { minX: 82.8, maxX: 92.3, minY: 2.0, maxY: 5.75, minZ: 24.5, maxZ: 25.2 }, // South left of main entrance
+      { minX: 95.7, maxX: 105.2, minY: 2.0, maxY: 5.75, minZ: 24.5, maxZ: 25.2 }, // South right of main entrance
+      { minX: 98.9, maxX: 99.5, minY: 2.0, maxY: 5.75, minZ: 9.6, maxZ: 20.5 }, // Radio partition north segment
+      { minX: 98.9, maxX: 99.5, minY: 2.0, maxY: 5.75, minZ: 22.6, maxZ: 23.9 }, // Radio partition south segment
+      { minX: 91.9, maxX: 92.5, minY: 2.0, maxY: 5.75, minZ: 9.6, maxZ: 22.5 }, // Dormitory partition
+      { minX: 100.5, maxX: 103.5, minY: 2.49, maxY: 3.3, minZ: 21.55, maxZ: 22.3 }, // Radio desk (low cover)
+      { minX: 100.2, maxX: 103.7, minY: 2.49, maxY: 4.25, minZ: 23.0, maxZ: 23.9 }, // Server racks
+    ];
+  }
+
+  private createRearmingScreenTexture(): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 160;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#0c1012';
+    ctx.fillRect(0, 0, 256, 160);
+    ctx.strokeStyle = '#334047';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(8, 8, 240, 144);
+    ctx.fillStyle = '#f28b30';
+    ctx.font = 'bold 20px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('DRONE BAY 01', 128, 56);
+    ctx.fillStyle = '#e7e6e1';
+    ctx.font = 'bold 22px monospace';
+    ctx.fillText('REARMING', 128, 92);
+    ctx.fillStyle = '#9ea6ab';
+    ctx.font = '14px monospace';
+    ctx.fillText('3x ORD · ETA 02:00', 128, 124);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.extraTextures.push(tex);
+    return tex;
+  }
+
+  private buildMapAccents(partitionMat: THREE.MeshStandardMaterial | null) {
+    if (this.mapAccentsGroup) {
+      this.scene.remove(this.mapAccentsGroup);
+    }
+    const group = new THREE.Group();
+    this.beaconLights = [];
+
+    // Open doorway partition replacing solid Service room partition (X=99.2, open Z=[20.5, 22.6])
+    const wallMat =
+      partitionMat ??
+      new THREE.MeshStandardMaterial({ color: 0xa89f92, roughness: 0.94, metalness: 0.02 });
+    const addSeg = (w: number, h: number, d: number, x: number, y: number, z: number) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
+      m.position.set(x, y, z);
+      m.receiveShadow = !this.isSoftwareGl;
+      m.castShadow = !this.isSoftwareGl;
+      group.add(m);
+    };
+    addSeg(0.28, 3.2, 10.7, 99.2, 4.1, 15.15); // North segment Z: 9.8..20.5
+    addSeg(0.28, 3.2, 1.2, 99.2, 4.1, 23.2); // South segment Z: 22.6..23.8
+    addSeg(0.28, 1.3, 2.1, 99.2, 5.05, 21.55); // Header lintel over doorway
+
+    // Server/Command Room lighting + glowing drone-rearming monitor + VR & Rifle desk props
+    const roomLight = new THREE.PointLight(0xd2dde8, 8.5, 16, 1.5);
+    roomLight.position.set(101.9, 4.95, 20.6);
+    group.add(roomLight);
+
+    const commonLight = new THREE.PointLight(0xd8cbb8, 5.0, 14, 1.6);
+    commonLight.position.set(95.6, 4.85, 20.5);
+    group.add(commonLight);
+
+    this.shelterRedLight = new THREE.PointLight(0xff3e24, 5.5, 14, 1.6);
+    this.shelterRedLight.position.set(101.9, 4.6, 23.0);
+    group.add(this.shelterRedLight);
+
+    // Server rack LED strips on the 3 cabinets at Z=23.0
+    const ledMat = new THREE.MeshBasicMaterial({ color: 0xff4b32 });
+    const greenLedMat = new THREE.MeshBasicMaterial({ color: 0x6ce588 });
+    for (let i = 0; i < 3; i++) {
+      const rx = 100.7 + i * 1.25;
+      const strip = new THREE.Mesh(
+        new THREE.BoxGeometry(0.16, 0.04, 0.03),
+        i === 1 ? ledMat : greenLedMat
+      );
+      strip.position.set(rx, 3.55, 23.03);
+      group.add(strip);
+    }
+
+    // Glowing "DRONE REARMING" terminal on the Radio desk (faces North -Z toward operator chair)
+    const monitorBase = new THREE.Mesh(
+      new THREE.BoxGeometry(0.68, 0.42, 0.06),
+      new THREE.MeshStandardMaterial({ color: 0x1d1f21, roughness: 0.5, metalness: 0.4 })
+    );
+    monitorBase.position.set(102.0, 3.58, 22.12);
+    group.add(monitorBase);
+
+    const screen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.62, 0.36),
+      new THREE.MeshBasicMaterial({ map: this.createRearmingScreenTexture() })
+    );
+    screen.position.set(102.0, 3.58, 22.08);
+    screen.rotation.y = Math.PI;
+    group.add(screen);
+
+    // Pick-up props resting on the Radio desk (VR headset + service rifle)
+    this.deskProps = createDeskGearProps();
+    this.deskProps.group.position.copy(this.radioDeskPos);
+    group.add(this.deskProps.group);
+
+    // Moroccan flag flying in the outpost yard east of the main building
+    const flagX = 107.2;
+    const flagZ = 27.5;
+    const flagGroundY = this.sampleMapHeight(flagX, flagZ);
+    const poleMat = new THREE.MeshStandardMaterial({
+      color: 0x626567,
+      roughness: 0.45,
+      metalness: 0.72,
+    });
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 10.5, 10), poleMat);
+    pole.position.set(flagX, flagGroundY + 5.25, flagZ);
+    pole.castShadow = !this.isSoftwareGl;
+    group.add(pole);
+
+    const flagGeo = new THREE.PlaneGeometry(3.8, 2.4, 18, 8);
+    const flagMat = new THREE.MeshStandardMaterial({
+      map: this.textures.moroccoFlag,
+      side: THREE.DoubleSide,
+      roughness: 0.85,
+      metalness: 0.02,
+      envMapIntensity: 0.4,
+    });
+    const flag = new THREE.Mesh(flagGeo, flagMat);
+    flag.position.set(flagX + 1.9, flagGroundY + 9.2, flagZ);
+    group.add(flag);
+    this.flagMesh = flag;
+
+    const attr = flag.geometry.attributes.position;
+    this.flagBaseZ = new Float32Array(attr.count);
+    for (let i = 0; i < attr.count; i++) {
+      this.flagBaseZ[i] = attr.getZ(i);
+    }
+
+    // Subtle emergency warning beacons on the Berm shelters & comms mast
+    const beaconPositions: [number, number, number][] = [
+      [66.0, 3.85, 18.0],
+      [64.3, 2.35, 34.0],
+      [68.6, 4.55, 2.0],
+      [110.0, 9.65, 13.0],
+    ];
+    const bulbGeo = new THREE.SphereGeometry(0.22, 8, 8);
+    const bulbMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f });
+    for (const [bx, by, bz] of beaconPositions) {
+      const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+      bulb.position.set(bx, by, bz);
+      group.add(bulb);
+
+      const light = new THREE.PointLight(0xff3824, 0, 26, 1.8);
+      light.position.set(bx, by + 0.15, bz);
+      group.add(light);
+      this.beaconLights.push(light);
+    }
+
+    this.scene.add(group);
+    this.mapAccentsGroup = group;
+  }
+
+  private buildFallbackScene() {
+    this.usingCustomMap = false;
+    const geo = new THREE.PlaneGeometry(680, 660, 116, 116);
+    geo.rotateX(-Math.PI / 2);
+    const posAttr = geo.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i) + 60;
+      posAttr.setZ(i, z);
+      posAttr.setY(i, groundHeightAt(x, z));
+    }
+    geo.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({
+      map: this.textures.sandAlbedo,
+      bumpMap: this.textures.sandBump,
+      bumpScale: 0.65,
+      roughnessMap: this.textures.sandRough,
+      roughness: 0.98,
+      metalness: 0.02,
+      color: 0xa49b8e,
+    });
+    this.fallbackTerrain = new THREE.Mesh(geo, mat);
+    this.fallbackTerrain.receiveShadow = true;
+    this.scene.add(this.fallbackTerrain);
+    this.groundMeshes = [this.fallbackTerrain];
+
+    this.fallbackOutpost = createOutpostStructures(this.textures, this.isSoftwareGl);
+    this.scene.add(this.fallbackOutpost.group);
+    this.flagMesh = this.fallbackOutpost.flagMesh;
+    const attr = this.flagMesh.geometry.attributes.position;
+    this.flagBaseZ = new Float32Array(attr.count);
+    for (let i = 0; i < attr.count; i++) {
+      this.flagBaseZ[i] = attr.getZ(i);
+    }
+    this.beaconLights = this.fallbackOutpost.beaconLights;
+    this.shelterRedLight = this.fallbackOutpost.bunkerRedLight;
+  }
+
+  private rawGridHeight(x: number, z: number): number {
+    const grid = this.heightGrid;
+    if (!grid) return 2.0;
+    const res = this.heightGridRes;
+    const stride = res + 1;
+    const min = this.heightGridMin;
+    const span = this.heightGridMax - min;
+    const fx = THREE.MathUtils.clamp(((x - min) / span) * res, 0, res - 0.001);
+    const fz = THREE.MathUtils.clamp(((z - min) / span) * res, 0, res - 0.001);
+    const x0 = Math.floor(fx);
+    const z0 = Math.floor(fz);
+    const tx = fx - x0;
+    const tz = fz - z0;
+    const i00 = z0 * stride + x0;
+    const h00 = grid[i00];
+    const h10 = grid[i00 + 1];
+    const h01 = grid[i00 + stride];
+    const h11 = grid[i00 + stride + 1];
+    const h0 = h00 + (h10 - h00) * tx;
+    const h1 = h01 + (h11 - h01) * tx;
+    let h = h0 + (h1 - h0) * tz;
+
+    for (let i = 0; i < this.deckBoxes.length; i++) {
+      const box = this.deckBoxes[i];
+      if (x >= box.min.x && x <= box.max.x && z >= box.min.z && z <= box.max.z) {
+        if (box.max.y > h) h = box.max.y;
+      }
+    }
+    return h;
+  }
+
+  private sampleMapHeight(x: number, z: number, outNormal?: [number, number, number]): number {
+    if (this.usingCustomMap && this.heightGrid) {
+      const h = this.rawGridHeight(x, z);
+      if (outNormal) {
+        const eps = 1.6;
+        const hL = this.rawGridHeight(x - eps, z);
+        const hR = this.rawGridHeight(x + eps, z);
+        const hD = this.rawGridHeight(x, z - eps);
+        const hU = this.rawGridHeight(x, z + eps);
+        _v3.set(hL - hR, 2 * eps, hD - hU).normalize();
+        outNormal[0] = _v3.x;
+        outNormal[1] = _v3.y;
+        outNormal[2] = _v3.z;
+      }
+      return h;
+    }
+    if (outNormal) groundNormalAt(x, z, outNormal);
+    return groundHeightAt(x, z);
   }
 
   private buildSkyDome(): THREE.Mesh {
@@ -418,7 +1122,7 @@ export class SandAndSignalEngine {
         uTop: { value: new THREE.Color(0x3a4652) },
         uMid: { value: new THREE.Color(0x6d706e) },
         uHorizon: { value: new THREE.Color(0x9f998e) },
-        uSunDir: { value: new THREE.Vector3(-0.68, 0.25, 0.48).normalize() },
+        uSunDir: { value: new THREE.Vector3(-0.72, 0.28, 0.44).normalize() },
         uSunColor: { value: new THREE.Color(0xeae2d6) },
         uThermal: { value: 0 },
       },
@@ -452,38 +1156,6 @@ export class SandAndSignalEngine {
       `,
     });
     return new THREE.Mesh(geo, this.skyMat);
-  }
-
-  private buildTerrain() {
-    const sizeX = 680;
-    const sizeZ = 660;
-    const segX = 116;
-    const segZ = 116;
-    const geo = new THREE.PlaneGeometry(sizeX, sizeZ, segX, segZ);
-    geo.rotateX(-Math.PI / 2);
-
-    const posAttr = geo.attributes.position;
-    for (let i = 0; i < posAttr.count; i++) {
-      const x = posAttr.getX(i);
-      const z = posAttr.getZ(i) + 60; // Shift terrain center slightly South (+Z)
-      posAttr.setZ(i, z);
-      posAttr.setY(i, groundHeightAt(x, z));
-    }
-    geo.computeVertexNormals();
-
-    const mat = new THREE.MeshStandardMaterial({
-      map: this.textures.sandAlbedo,
-      bumpMap: this.textures.sandBump,
-      bumpScale: 0.65,
-      roughnessMap: this.textures.sandRough,
-      roughness: 0.98,
-      metalness: 0.02,
-      color: 0xa49b8e,
-    });
-
-    this.terrainMesh = new THREE.Mesh(geo, mat);
-    this.terrainMesh.receiveShadow = true;
-    this.scene.add(this.terrainMesh);
   }
 
   private initParticlePool() {
@@ -544,10 +1216,13 @@ export class SandAndSignalEngine {
     this.soldiers.forEach((s) => this.scene.remove(s.rig.group));
     this.soldiers = [];
 
-    this.missiles.forEach((m) => {
-      this.scene.remove(m.mesh);
-    });
+    this.missiles.forEach((m) => this.scene.remove(m.mesh));
     this.missiles = [];
+    this.activeMissile = null;
+    this.missileBoosting = false;
+    this.boostHeldMouse = false;
+    this.impactHoldTimer = 0;
+    this.missileStaticBurst = 0;
 
     this.shockwaves.forEach((sw) => this.scene.remove(sw.mesh));
     this.shockwaves = [];
@@ -564,37 +1239,38 @@ export class SandAndSignalEngine {
   private spawnConvoy() {
     this.clearDynamicActors();
 
-    // 7 technical pickup trucks advancing in a spread tactical desert column
+    // 7 technical pickup trucks advancing East (+X) from the western Sahara approach toward the Berm (X ≈ 49..58)
+    // Truck 0 & Truck 6 run straight over the dry-wadi bridge corridor at Z ≈ 18!
     const formations: [number, number, number, number][] = [
-      // [startX, startZ, stopZ, lateralTargetX]
-      [-48, 178, 43, -38],
-      [-28, 162, 37, -21],
-      [-9, 186, 40, -6],
-      [11, 169, 36, 9],
-      [31, 182, 42, 23],
-      [49, 174, 46, 39],
-      [-2, 206, 49, 1],
+      // [startX, startZ, stopX, lateralTargetZ]
+      [-78, 18.0, 35, 18.0],
+      [-70, 28.0, 36, 27.0],
+      [-68, 9.0, 38, 10.5],
+      [-84, 38.0, 33, 35.0],
+      [-74, 2.5, 40, 4.5],
+      [-92, 48.0, 31, 43.0],
+      [-96, 17.5, 28, 18.8],
     ];
 
-    formations.forEach(([sx, sz, stopZ, tx], i) => {
+    formations.forEach(([sx, sz, stopX, targetZ], i) => {
       const rig = createTechnicalTruck(i, this.textures);
-      const y = groundHeightAt(sx, sz);
+      const y = this.sampleMapHeight(sx, sz);
       rig.group.position.set(sx, y, sz);
-      rig.group.rotation.y = Math.PI; // facing North (-Z) toward the Berm
+      rig.group.rotation.y = Math.PI / 2; // nose faces East (+X) toward the Berm
       this.scene.add(rig.group);
 
       const origColors = rig.bodyMaterials.map((m) => m.color.clone());
-      const baseSpeed = 4.6 + (i % 3) * 0.65;
+      const baseSpeed = 4.2 + (i % 3) * 0.6;
 
       this.technicals.push({
         id: i,
         rig,
         pos: new THREE.Vector3(sx, y, sz),
-        yaw: Math.PI,
+        yaw: Math.PI / 2,
         baseSpeed,
         speed: baseSpeed,
-        stopZ,
-        lateralTargetX: tx,
+        stopX,
+        lateralTargetZ: targetZ,
         destroyed: false,
         disembarked: false,
         dustTimer: Math.random() * 0.25,
@@ -612,8 +1288,57 @@ export class SandAndSignalEngine {
     this.promptRemoveVr = false;
     this.lockedTargetId = null;
     this.prevLockedId = null;
-    this.bunkerLookYaw = 0;
-    this.bunkerLookPitch = 0;
+
+    // Reset on-foot server/command room & rifle combat state
+    this.hasGear = false;
+    this.rifleAmmo = this.rifleMagSize;
+    this.reloading = false;
+    this.reloadTimer = 0;
+    this.adsHeld = false;
+    this.adsToggle = false;
+    this.adsBlend = 0;
+    this.fireCooldown = 0;
+    this.rifleRecoil = 0;
+    this.rifleFlashTimer = 0;
+    this.walkBob = 0;
+    this.stepTimer = 0;
+    this.hitMarker = 'none';
+    this.hitMarkerTimer = 0;
+    this.interactPrompt = '';
+    this.headshots = 0;
+    this.enemiesTotal = 0;
+    this.droneRearmSec = 120;
+    this.combatStarted = false;
+    this.playerHp = this.playerMaxHp;
+    this.damageFlash = 0;
+    this.lastHitWeapon = '';
+    this.playerMoving = false;
+    this.playerSprinting = false;
+    this.losExposedTime = 0;
+    this.playerJumpY = 0;
+    this.playerVelY = 0;
+    this.playerGrounded = true;
+    this.crouching = false;
+    this.eyeOffset = 1.66;
+    this.leanOffset = 0;
+    this.leanRoll = 0;
+    this.peekUpOffset = 0;
+    this.playerPos.set(102.0, 4.15, 20.15);
+    this.playerYaw = Math.PI;
+    this.playerPitch = -0.16;
+    if (this.deskProps) this.deskProps.group.visible = true;
+    if (this.rifleVm) {
+      this.rifleVm.group.visible = false;
+      this.rifleVm.muzzleFlash.visible = false;
+    }
+    if (this.rifleLight) this.rifleLight.intensity = 0;
+    if (document.pointerLockElement === this.renderer.domElement) {
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        // ignore pointer lock exit failures inside sandboxed iframes
+      }
+    }
 
     this.drone.missiles.forEach((m) => {
       m.visible = true;
@@ -626,6 +1351,7 @@ export class SandAndSignalEngine {
   // ------------------------------------------------------------------
 
   startIntro() {
+    if (!this.mapLoaded) return;
     this.sound.unlock();
     this.setPhase('intro_brother_a');
   }
@@ -640,6 +1366,7 @@ export class SandAndSignalEngine {
   }
 
   skipToDrone() {
+    if (!this.mapLoaded) return;
     this.sound.unlock();
     this.beginDronePlay();
   }
@@ -647,11 +1374,22 @@ export class SandAndSignalEngine {
   beginDronePlay() {
     this.sound.unlock();
     this.spawnConvoy();
-    this.dronePos.set(0, 38, 32);
+    this.loiterAngle = 0.15;
+    this.dronePos.set(
+      -4 + Math.cos(this.loiterAngle) * 34,
+      78,
+      18 + Math.sin(this.loiterAngle) * 24
+    );
     this.droneVel.set(0, 0, 0);
     this.droneYaw = 0;
-    this.dronePitch = -0.22;
+    this.dronePitch = -0.85;
     this.droneRoll = 0;
+    this.camLookTarget.set(-34, 3, 20);
+    this.activeMissile = null;
+    this.missileBoosting = false;
+    this.boostHeldMouse = false;
+    this.impactHoldTimer = 0;
+    this.missileStaticBurst = 0;
     this.batteryVolts = 16.4;
     this.flashExposure = 0;
     this.cameraMode = 'fpv';
@@ -660,8 +1398,8 @@ export class SandAndSignalEngine {
     this.setPhase('drone_play');
     this.setSubtitle(
       'Command',
-      'Seven technicals crossing the south flats. Three warheads left—pick your targets.',
-      6.2
+      'Drone orbiting high overhead. Aim the camera and click to launch a guided missile.',
+      6.5
     );
   }
 
@@ -693,14 +1431,478 @@ export class SandAndSignalEngine {
     this.applyThermalVisuals();
     this.setSubtitle(
       'Tariq',
-      'Feed is down... they are right on the wire.',
-      3.5
+      'Feed is down. Grab the VR headset and rifle, then get to the Berm.',
+      4.5
     );
     this.setPhase('vr_removing');
   }
 
+  pickupGear() {
+    if (this.phase !== 'command_room' || this.hasGear) return;
+    this.sound.unlock();
+    this.sound.playGearPickup();
+    this.hasGear = true;
+    this.interactPrompt = '';
+    if (this.deskProps) this.deskProps.group.visible = false;
+    if (this.rifleVm) this.rifleVm.group.visible = true;
+    this.spawnBermDefenders();
+    this.combatStarted = true;
+    this.setSubtitle(
+      'Command',
+      'Drone bay is rearming. Clear the hostiles on the Berm.',
+      5.5
+    );
+    this.setPhase('berm_combat');
+    this.requestPointerLock();
+  }
+
+  requestPointerLock() {
+    try {
+      const el = this.renderer.domElement;
+      if (el && document.pointerLockElement !== el && typeof el.requestPointerLock === 'function') {
+        const res = el.requestPointerLock() as unknown as Promise<void> | undefined;
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {
+            // iframe may reject pointer lock; drag-look fallback stays active
+          });
+        }
+      }
+    } catch {
+      // ignore pointer lock restrictions
+    }
+  }
+
+  triggerReload() {
+    if (!this.hasGear || this.reloading || this.rifleAmmo >= this.rifleMagSize) return;
+    if (this.phase !== 'command_room' && this.phase !== 'berm_combat') return;
+    this.reloading = true;
+    this.reloadTimer = 1.25;
+    this.sound.playReload();
+    this.emitHud();
+  }
+
+  private spawnBermDefenders() {
+    this.soldiers.forEach((s) => this.scene.remove(s.rig.group));
+    this.soldiers = [];
+
+    const survivingTrucks = this.technicals.filter((t) => !t.destroyed).length;
+    const count = Math.max(8, Math.min(12, survivingTrucks * 2));
+
+    for (let i = 0; i < count; i++) {
+      const z = 6.0 + (i / Math.max(1, count - 1)) * 28.0 + (Math.random() - 0.5) * 1.4;
+      // Scan across the sand berm to stand directly on top of the crest peak
+      let bestX = BERM_CREST_X;
+      let bestY = -Infinity;
+      for (let x = 51.0; x <= 61.0; x += 0.5) {
+        const h = this.sampleMapHeight(x, z);
+        if (h > bestY) {
+          bestY = h;
+          bestX = x;
+        }
+      }
+      if (bestY <= -100) {
+        bestY = this.sampleMapHeight(BERM_CREST_X, z);
+      }
+
+      const rig = createHostileSoldier(100 + i);
+      rig.group.position.set(bestX, bestY, z);
+      rig.group.rotation.y = Math.PI / 2; // face East (+X) toward outpost
+      this.scene.add(rig.group);
+
+      const origColors = rig.bodyMaterials.map((m) => m.color.clone());
+      this.soldiers.push({
+        id: i,
+        rig,
+        pos: new THREE.Vector3(bestX, bestY, z),
+        targetPos: new THREE.Vector3(bestX, bestY, z),
+        phase: Math.random() * Math.PI * 2,
+        speed: 0,
+        arrived: true,
+        fireCooldown: 1.0 + Math.random() * 2.2,
+        flashTimer: 0,
+        hp: 3,
+        dead: false,
+        deathProgress: 0,
+        flinchTimer: 0,
+        onBerm: true,
+        origColors,
+      });
+    }
+    this.enemiesTotal = count;
+  }
+
+  private fireRifleShot() {
+    if (this.phase !== 'berm_combat' || !this.hasGear || this.reloading) return;
+    if (this.fireCooldown > 0) return;
+    if (this.rifleAmmo <= 0) {
+      this.triggerReload();
+      return;
+    }
+
+    this.rifleAmmo -= 1;
+    this.fireCooldown = 0.13;
+    this.rifleRecoil = 1.0;
+    this.rifleFlashTimer = 0.05;
+    this.playerPitch = THREE.MathUtils.clamp(this.playerPitch + 0.018, -1.2, 1.2);
+    this.cameraShake = Math.max(this.cameraShake, 0.09);
+    this.sound.playRifleShot();
+
+    // Hitscan ray straight through center reticle
+    this.raycaster.setFromCamera(_v2.set(0, 0) as unknown as THREE.Vector2, this.camera);
+    const origin = this.raycaster.ray.origin.clone();
+    const dir = this.raycaster.ray.direction.clone();
+
+    const targets: THREE.Object3D[] = [];
+    const lookup = new Map<THREE.Object3D, { soldier: SoldierState; isHead: boolean }>();
+    for (let i = 0; i < this.soldiers.length; i++) {
+      const s = this.soldiers[i];
+      if (s.dead) continue;
+      targets.push(s.rig.headHit, s.rig.bodyHit);
+      lookup.set(s.rig.headHit, { soldier: s, isHead: true });
+      lookup.set(s.rig.bodyHit, { soldier: s, isHead: false });
+    }
+
+    // Clip player's rifle ray against solid 3D walls/cover first so shots cannot pass through walls
+    const wallHitDist = this.raycastSolidWalls(
+      origin.x,
+      origin.y,
+      origin.z,
+      dir.x,
+      dir.y,
+      dir.z,
+      110
+    );
+
+    const hits = this.raycaster.intersectObjects(targets, false);
+    const maxShotDist = Math.min(110, wallHitDist);
+    let endPoint = origin.clone().addScaledVector(dir, maxShotDist);
+
+    const validHit = hits.find((h) => h.distance < wallHitDist - 0.05);
+    if (validHit) {
+      // Favor headshot if ray hits the same soldier's head volume within tight depth tolerance
+      let chosen = validHit;
+      const closestMeta = lookup.get(chosen.object);
+      if (closestMeta && !closestMeta.isHead) {
+        const headCandidate = hits.find((h) => {
+          const m = lookup.get(h.object);
+          return (
+            h.distance < wallHitDist - 0.05 &&
+            m &&
+            m.soldier === closestMeta.soldier &&
+            m.isHead &&
+            h.distance - chosen.distance < 0.45
+          );
+        });
+        if (headCandidate) chosen = headCandidate;
+      }
+
+      const meta = lookup.get(chosen.object);
+      endPoint.copy(chosen.point);
+
+      if (meta && !meta.soldier.dead) {
+        const s = meta.soldier;
+        const dmg = meta.isHead ? 3 : 1; // 1 headshot or 3 body shots
+        s.hp = Math.max(0, s.hp - dmg);
+        this.sound.playHitMarker(meta.isHead);
+        this.hitMarker = meta.isHead ? 'head' : 'body';
+        this.hitMarkerTimer = meta.isHead ? 0.24 : 0.16;
+
+        // Subtle impact puff
+        this.spawnParticle(
+          chosen.point,
+          _v2.set((Math.random() - 0.5) * 1.2, 1.4, (Math.random() - 0.5) * 1.2),
+          meta.isHead ? 0xb88b76 : 0xb3a58c,
+          0.35,
+          0.95,
+          0.25,
+          0.5,
+          0.28
+        );
+
+        if (s.hp <= 0) {
+          s.dead = true;
+          s.rig.muzzleFlash.visible = false;
+          if (meta.isHead) this.headshots += 1;
+          s.rig.bodyMaterials.forEach((m) => {
+            m.color.multiplyScalar(0.68);
+          });
+        } else {
+          s.flinchTimer = 0.16;
+          s.rig.bodyMaterials.forEach((m) => {
+            m.emissive.setHex(0x6b281c);
+            m.emissiveIntensity = 0.65;
+          });
+        }
+      }
+    } else if (wallHitDist < 110) {
+      // Concrete/cover chip puff at wall contact
+      this.spawnParticle(
+        endPoint,
+        _v2.set((Math.random() - 0.5) * 1.2, 1.2, (Math.random() - 0.5) * 1.2),
+        0xc4bcb0,
+        0.38,
+        1.15,
+        0.3,
+        0.52,
+        0.35
+      );
+    } else if (this.usingCustomMap && this.heightGrid) {
+      // Quick terrain puff on miss
+      for (let t = 4; t < maxShotDist; t += 2.2) {
+        const rx = origin.x + dir.x * t;
+        const ry = origin.y + dir.y * t;
+        const rz = origin.z + dir.z * t;
+        if (ry <= this.sampleMapHeight(rx, rz)) {
+          endPoint.set(rx, ry + 0.08, rz);
+          this.spawnParticle(
+            endPoint,
+            _v2.set(0, 2.2, 0),
+            0xbca88b,
+            0.65,
+            2.1,
+            0.55,
+            0.55,
+            0.52
+          );
+          break;
+        }
+      }
+    }
+
+    // Brief tracer from muzzle anchor to exact solid impact point
+    if (this.rifleVm) {
+      this.rifleVm.muzzleAnchor.getWorldPosition(_v1);
+      this.fireTracerFrom(_v1, endPoint);
+    }
+
+    if (this.rifleAmmo === 0) {
+      this.triggerReload();
+    }
+
+    this.checkBermCleared();
+    this.emitHud();
+  }
+
+  private checkBermCleared() {
+    if (this.phase !== 'berm_combat' || !this.combatStarted) return;
+    const alive = this.soldiers.filter((s) => s.onBerm && !s.dead).length;
+    if (alive === 0 && this.enemiesTotal > 0) {
+      this.hitMarker = 'none';
+      this.hitMarkerTimer = 0;
+      this.adsHeld = false;
+      this.adsToggle = false;
+      this.interactPrompt = '';
+      this.setSubtitle('Tariq', 'Berm is clear. Holding position while the drone rearms.', 6.0);
+      if (document.pointerLockElement === this.renderer.domElement) {
+        try {
+          document.exitPointerLock?.();
+        } catch {
+          // ignore
+        }
+      }
+      this.setPhase('prologue_cleared');
+    }
+  }
+
+  retryAssault() {
+    this.sound.unlock();
+    this.playerHp = this.playerMaxHp;
+    this.damageFlash = 0;
+    this.lastHitWeapon = '';
+    this.playerMoving = false;
+    this.playerSprinting = false;
+    this.losExposedTime = 0;
+    this.playerJumpY = 0;
+    this.playerVelY = 0;
+    this.playerGrounded = true;
+    this.crouching = false;
+    this.eyeOffset = 1.66;
+    this.leanOffset = 0;
+    this.leanRoll = 0;
+    this.peekUpOffset = 0;
+    this.hasGear = true;
+    this.rifleAmmo = this.rifleMagSize;
+    this.reloading = false;
+    this.reloadTimer = 0;
+    this.adsHeld = false;
+    this.adsToggle = false;
+    this.adsBlend = 0;
+    this.fireCooldown = 0;
+    this.rifleRecoil = 0;
+    this.rifleFlashTimer = 0;
+    this.hitMarker = 'none';
+    this.hitMarkerTimer = 0;
+    this.interactPrompt = '';
+    this.headshots = 0;
+    this.droneRearmSec = 120;
+    this.playerPos.set(102.0, 4.15, 20.15);
+    this.playerYaw = Math.PI;
+    this.playerPitch = -0.06;
+    if (this.deskProps) this.deskProps.group.visible = false;
+    if (this.rifleVm) {
+      this.rifleVm.group.visible = true;
+      this.rifleVm.muzzleFlash.visible = false;
+    }
+    if (this.rifleLight) this.rifleLight.intensity = 0;
+    this.spawnBermDefenders();
+    this.combatStarted = true;
+    this.setSubtitle(
+      'Command',
+      'Back on your feet. Clear the KA shooters on the Berm.',
+      4.5
+    );
+    this.setPhase('berm_combat');
+    this.requestPointerLock();
+  }
+
+  private raycastSolidWalls(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDist: number
+  ): number {
+    let closest = Infinity;
+    for (let i = 0; i < this.wallBoxes.length; i++) {
+      const b = this.wallBoxes[i];
+      let tmin = 0;
+      let tmax = Math.min(maxDist, closest);
+
+      if (Math.abs(dx) < 1e-6) {
+        if (ox < b.minX || ox > b.maxX) continue;
+      } else {
+        const inv = 1 / dx;
+        let t1 = (b.minX - ox) * inv;
+        let t2 = (b.maxX - ox) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tmin = Math.max(tmin, t1);
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) continue;
+      }
+
+      if (Math.abs(dy) < 1e-6) {
+        if (oy < b.minY || oy > b.maxY) continue;
+      } else {
+        const inv = 1 / dy;
+        let t1 = (b.minY - oy) * inv;
+        let t2 = (b.maxY - oy) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tmin = Math.max(tmin, t1);
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) continue;
+      }
+
+      if (Math.abs(dz) < 1e-6) {
+        if (oz < b.minZ || oz > b.maxZ) continue;
+      } else {
+        const inv = 1 / dz;
+        let t1 = (b.minZ - oz) * inv;
+        let t2 = (b.maxZ - oz) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tmin = Math.max(tmin, t1);
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) continue;
+      }
+
+      if (tmax >= 0 && tmin >= 0 && tmin < closest) {
+        closest = tmin;
+      }
+    }
+    return closest;
+  }
+
+  private segmentHitsWall(x1: number, z1: number, x2: number, z2: number): boolean {
+    for (let i = 0; i < this.wallBoxes.length; i++) {
+      const b = this.wallBoxes[i];
+      // Skip low interior furniture (desk / server racks) inside radio room
+      if (b.minX >= 100.0 && b.maxZ <= 24.0) continue;
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      let tmin = 0;
+      let tmax = 1;
+      if (Math.abs(dx) < 1e-6) {
+        if (x1 < b.minX || x1 > b.maxX) continue;
+      } else {
+        const inv = 1 / dx;
+        let t1 = (b.minX - x1) * inv;
+        let t2 = (b.maxX - x1) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tmin = Math.max(tmin, t1);
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) continue;
+      }
+      if (Math.abs(dz) < 1e-6) {
+        if (z1 < b.minZ || z1 > b.maxZ) continue;
+      } else {
+        const inv = 1 / dz;
+        let t1 = (b.minZ - z1) * inv;
+        let t2 = (b.maxZ - z1) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tmin = Math.max(tmin, t1);
+        tmax = Math.min(tmax, t2);
+        if (tmin > tmax) continue;
+      }
+      if (tmax >= 0 && tmin <= 1) return true;
+    }
+    return false;
+  }
+
+  private applyPlayerDamage(amount: number, weapon: string) {
+    if (this.phase !== 'berm_combat' || this.playerHp <= 0) return;
+    this.playerHp = Math.max(0, this.playerHp - amount);
+    this.lastHitWeapon = weapon;
+    this.damageFlash = 1.0;
+    this.cameraShake = Math.max(this.cameraShake, 0.42);
+    this.playerPitch = THREE.MathUtils.clamp(this.playerPitch + 0.045, -1.2, 1.2);
+    const fatal = this.playerHp <= 0;
+    this.sound.playPlayerHit(fatal);
+
+    if (fatal) {
+      this.hitMarker = 'none';
+      this.hitMarkerTimer = 0;
+      this.adsHeld = false;
+      this.adsToggle = false;
+      this.reloading = false;
+      this.interactPrompt = '';
+      this.setSubtitle('', '', 0);
+      if (document.pointerLockElement === this.renderer.domElement) {
+        try {
+          document.exitPointerLock?.();
+        } catch {
+          // ignore
+        }
+      }
+      this.setPhase('player_dead');
+    } else {
+      this.emitHud();
+    }
+  }
+
   fireCurrentTarget() {
     if (this.phase !== 'drone_play') return;
+    if (this.activeMissile || this.impactHoldTimer > 0) return;
     this.sound.unlock();
     if (this.ammo <= 0) return;
 
@@ -709,16 +1911,16 @@ export class SandAndSignalEngine {
     if (pylonMissile) {
       pylonMissile.visible = false;
     }
-    const lateralOffset = missileSlotIdx === 0 ? -0.9 : missileSlotIdx === 1 ? 0.9 : 0;
     const spawnPos = new THREE.Vector3(
-      this.dronePos.x + lateralOffset,
-      this.dronePos.y - 1.15,
-      this.dronePos.z + 1.2
+      this.dronePos.x,
+      this.dronePos.y - 2.2,
+      this.dronePos.z
     );
 
     this.ammo -= 1;
     this.sound.playMissileLaunch();
-    this.cameraShake = Math.max(this.cameraShake, 0.45);
+    this.cameraShake = Math.max(this.cameraShake, 0.55);
+    this.missileStaticBurst = 0.65;
 
     const mesh = new THREE.Mesh(
       new THREE.CylinderGeometry(0.16, 0.2, 1.85, 8),
@@ -745,32 +1947,38 @@ export class SandAndSignalEngine {
     if (targetId !== null) {
       const t = this.technicals[targetId];
       if (t && !t.destroyed) {
-        targetPoint.copy(t.pos);
-        targetPoint.y += 1.2;
+        targetPoint.set(t.pos.x, t.pos.y + 0.8, t.pos.z);
       }
     }
+    targetPoint.x = THREE.MathUtils.clamp(targetPoint.x, -108, 60);
+    targetPoint.z = THREE.MathUtils.clamp(targetPoint.z, -16, 62);
+    targetPoint.y = this.sampleMapHeight(targetPoint.x, targetPoint.z) + 0.5;
 
     const dir = targetPoint.clone().sub(spawnPos).normalize();
-    this.missiles.push({
+    this.missileSpeed = 30;
+    this.missileBoosting = false;
+    const missile: MissileState = {
       mesh,
       flare,
       pos: spawnPos,
-      vel: dir.multiplyScalar(78),
+      vel: dir.multiplyScalar(this.missileSpeed),
       targetId,
       targetPoint,
       age: 0,
       trailTimer: 0,
-    });
+    };
+    this.missiles.push(missile);
+    this.activeMissile = missile;
 
     if (this.ammo === 2) {
-      this.setSubtitle('Tariq', 'One away. Two left on the wing.', 3.4);
+      this.setSubtitle('Tariq', 'Predator away—guide it onto the target. Hold click/Space to boost.', 3.8);
     } else if (this.ammo === 1) {
-      this.setSubtitle('Tariq', 'Second strike away—last missile remaining.', 3.4);
+      this.setSubtitle('Tariq', 'Second missile live. Last warhead left on the pylon.', 3.5);
     } else if (this.ammo === 0) {
       this.setSubtitle(
         'Tariq',
-        'Ordnance dry. Wait—the rest are breaking hard toward the wall.',
-        4.6
+        'Last missile away. Make it count.',
+        3.5
       );
     }
     this.emitHud();
@@ -804,7 +2012,7 @@ export class SandAndSignalEngine {
     if (this.thermal) {
       this.skyMat.uniforms.uThermal.value = 1;
       this.fog.color.setHex(0x1f2428);
-      this.fog.density = 0.0028;
+      this.fog.density = 0.0026;
       this.scene.background = new THREE.Color(0x1f2428);
       this.sunLight.intensity = 1.55;
       this.sunLight.color.setHex(0xd8e0e8);
@@ -819,10 +2027,10 @@ export class SandAndSignalEngine {
     } else {
       this.skyMat.uniforms.uThermal.value = 0;
       this.fog.color.setHex(0x8e8980);
-      this.fog.density = 0.0041;
+      this.fog.density = 0.0038;
       this.scene.background = new THREE.Color(0x8e8980);
-      this.sunLight.intensity = 2.25;
-      this.sunLight.color.setHex(0xe5ddd2);
+      this.sunLight.intensity = 2.35;
+      this.sunLight.color.setHex(0xe6ddd0);
       this.technicals.forEach((t) => {
         t.rig.bodyMaterials.forEach((m, idx) => {
           m.emissive.setHex(0x000000);
@@ -846,10 +2054,12 @@ export class SandAndSignalEngine {
     if (this.phase === 'drone_play') {
       if (code === 'Space') {
         e.preventDefault();
-        this.fireCurrentTarget();
+        if (!this.activeMissile && this.impactHoldTimer <= 0) {
+          this.fireCurrentTarget();
+        }
       } else if (code === 'KeyV') {
         this.toggleThermal();
-      } else if (code === 'KeyC') {
+      } else if (code === 'KeyC' && !this.activeMissile) {
         this.toggleCameraMode();
       } else if (code === 'KeyM') {
         this.toggleMute();
@@ -860,6 +2070,24 @@ export class SandAndSignalEngine {
         this.triggerRemoveVr();
       } else if (code === 'KeyV') {
         this.toggleThermal();
+      }
+    } else if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+      if ((code === 'KeyE' || code === 'KeyF') && !this.hasGear && this.interactPrompt) {
+        e.preventDefault();
+        this.pickupGear();
+      } else if (code === 'KeyR') {
+        this.triggerReload();
+      } else if (code === 'KeyC') {
+        this.crouching = !this.crouching;
+      } else if (code === 'Space') {
+        e.preventDefault();
+        if (this.playerGrounded) {
+          this.playerVelY = 7.2;
+          this.playerGrounded = false;
+          this.crouching = false;
+        }
+      } else if (code === 'KeyM') {
+        this.toggleMute();
       }
     } else if (this.phase === 'intro_brother_a' || this.phase === 'intro_brother_b') {
       if (code === 'Space' || code === 'Enter') {
@@ -873,6 +2101,17 @@ export class SandAndSignalEngine {
     this.keys.delete(e.code);
   };
 
+  private onPointerLockChange = () => {
+    this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    this.emitHud();
+  };
+
+  private onContextMenu = (e: MouseEvent) => {
+    if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+      e.preventDefault();
+    }
+  };
+
   private onPointerMove = (e: PointerEvent) => {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -884,46 +2123,70 @@ export class SandAndSignalEngine {
     this.pointerViewport.x = (this.pointerNdc.x + 1) * 0.5;
     this.pointerViewport.y = (1 - this.pointerNdc.y) * 0.5;
 
-    if (this.phase === 'bunker_end' && this.draggingLook) {
-      const dx = e.clientX - this.lastDragX;
-      const dy = e.clientY - this.lastDragY;
-      this.lastDragX = e.clientX;
-      this.lastDragY = e.clientY;
-      this.bunkerLookYaw = THREE.MathUtils.clamp(
-        this.bunkerLookYaw - dx * 0.004,
-        -0.78,
-        0.78
-      );
-      this.bunkerLookPitch = THREE.MathUtils.clamp(
-        this.bunkerLookPitch - dy * 0.003,
-        -0.25,
-        0.24
-      );
+    if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+      if (this.pointerLocked) {
+        const sens = this.adsHeld || this.adsToggle ? 0.0016 : 0.0024;
+        this.playerYaw -= e.movementX * sens;
+        this.playerPitch = THREE.MathUtils.clamp(
+          this.playerPitch - e.movementY * sens,
+          -1.2,
+          1.2
+        );
+      } else if (this.draggingLook) {
+        const dx = e.clientX - this.lastDragX;
+        const dy = e.clientY - this.lastDragY;
+        this.lastDragX = e.clientX;
+        this.lastDragY = e.clientY;
+        const sens = this.adsHeld || this.adsToggle ? 0.0026 : 0.004;
+        this.playerYaw -= dx * sens;
+        this.playerPitch = THREE.MathUtils.clamp(
+          this.playerPitch - dy * sens,
+          -1.2,
+          1.2
+        );
+      }
     }
   };
 
   private onPointerDown = (e: PointerEvent) => {
     this.sound.unlock();
     if (this.phase === 'drone_play' && e.button === 0) {
-      this.fireCurrentTarget();
-    } else if (this.phase === 'bunker_end') {
-      this.draggingLook = true;
-      this.lastDragX = e.clientX;
-      this.lastDragY = e.clientY;
+      if (this.activeMissile) {
+        this.boostHeldMouse = true;
+      } else if (this.impactHoldTimer <= 0) {
+        this.fireCurrentTarget();
+      }
+    } else if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+      if (!this.hasGear && this.interactPrompt && e.button === 0) {
+        this.pickupGear();
+        return;
+      }
+      if (e.button === 2) {
+        this.adsHeld = true;
+      } else if (e.button === 0) {
+        if (!this.pointerLocked) {
+          this.requestPointerLock();
+          this.draggingLook = true;
+          this.lastDragX = e.clientX;
+          this.lastDragY = e.clientY;
+        }
+        if (this.hasGear) {
+          this.fireRifleShot();
+        }
+      }
     }
   };
 
-  private onPointerUp = () => {
+  private onPointerUp = (e: PointerEvent) => {
     this.draggingLook = false;
+    this.boostHeldMouse = false;
+    if (e.button === 2) {
+      this.adsHeld = false;
+    }
   };
 
-  private onWheel = (e: WheelEvent) => {
-    if (this.phase !== 'drone_play') return;
-    this.dronePos.y = THREE.MathUtils.clamp(
-      this.dronePos.y + Math.sign(e.deltaY) * 3.5,
-      20,
-      86
-    );
+  private onWheel = () => {
+    // Altitude is fixed on autonomous high-altitude loiter drone
   };
 
   private onResize = () => {
@@ -947,6 +2210,8 @@ export class SandAndSignalEngine {
   private bindEvents() {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    this.renderer.domElement.addEventListener('contextmenu', this.onContextMenu);
     this.renderer.domElement.addEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
@@ -1024,15 +2289,15 @@ export class SandAndSignalEngine {
     this.updateShockwaves(dt);
     this.updateDroneAndCamera(dt);
 
-    // Subtle blowing desert wind haze across the battlefield
+    // Subtle blowing desert wind haze across the western battlefield
     this.ambientDustTimer -= dt;
-    if (this.ambientDustTimer <= 0) {
+    if (this.ambientDustTimer <= 0 && this.mapLoaded) {
       this.ambientDustTimer = 0.36;
-      const dx = (Math.random() - 0.5) * 180;
-      const dz = 18 + Math.random() * 175;
-      _v1.set(dx, groundHeightAt(dx, dz) + 1.4, dz);
-      _v2.set(6.5 + Math.random() * 4.5, 0.35, -1.2);
-      this.spawnParticle(_v1, _v2, 0x9c9488, 6.5, 16, 4.2, 0.09, 0.12);
+      const dx = -85 + Math.random() * 145;
+      const dz = -8 + Math.random() * 78;
+      _v1.set(dx, this.sampleMapHeight(dx, dz) + 1.4, dz);
+      _v2.set(5.5 + Math.random() * 4.0, 0.35, -1.8);
+      this.spawnParticle(_v1, _v2, 0x9c9488, 6.2, 15, 4.2, 0.09, 0.12);
     }
 
     // Decay transient blast point light
@@ -1044,11 +2309,15 @@ export class SandAndSignalEngine {
     const alarmActive =
       this.phase === 'disembark' ||
       this.phase === 'vr_removing' ||
-      this.phase === 'bunker_end';
+      this.phase === 'command_room';
+    const inShelter =
+      this.phase === 'vr_removing' ||
+      this.phase === 'command_room' ||
+      (this.phase === 'berm_combat' && this.playerPos.x >= 83.0 && this.playerPos.z <= 25.0);
     this.sound.updateAmbience(
       this.phase === 'drone_play' || this.phase === 'disembark',
       this.droneVel.length(),
-      this.phase === 'bunker_end' || this.phase === 'vr_removing',
+      inShelter,
       alarmActive,
       dt
     );
@@ -1058,13 +2327,15 @@ export class SandAndSignalEngine {
       const u = this.opticsPass.uniforms;
       u.uTime.value = this.totalTime;
       u.uDistort.value = inFpv && this.cameraMode === 'fpv' ? 0.14 : 0.0;
-      u.uChroma.value = inFpv ? 0.0022 + this.flashExposure * 0.008 + (1 - this.signalQuality) * 0.01 : 0.0008;
+      u.uChroma.value = inFpv
+        ? 0.0022 + this.flashExposure * 0.008 + (1 - this.signalQuality) * 0.01
+        : 0.0008;
       u.uGrain.value = inFpv ? 0.042 : 0.022;
       u.uThermal.value = this.thermal ? 1.0 : 0.0;
       u.uSignalLoss.value = inFpv
         ? this.phase === 'disembark'
           ? Math.min(1, (1 - this.signalQuality) * 1.15)
-          : Math.max(0, (1 - this.signalQuality) * 0.4)
+          : Math.max(this.missileStaticBurst * 0.72, (1 - this.signalQuality) * 0.4)
         : this.phase === 'vr_removing'
           ? Math.max(0, 1 - this.vrProgress * 1.6)
           : 0;
@@ -1085,54 +2356,60 @@ export class SandAndSignalEngine {
   }
 
   private updateOutpostAnimations(dt: number) {
-    // Rotating radar dish
-    this.outpost.radarDish.rotation.y += dt * 0.65;
+    if (this.fallbackOutpost) {
+      this.fallbackOutpost.radarDish.rotation.y += dt * 0.65;
+      this.fallbackOutpost.allySilhouette.position.y =
+        Math.sin(this.totalTime * 1.8) * 0.03;
+    }
 
     // Moroccan flag desert breeze ripple
-    const attr = this.outpost.flagMesh.geometry.attributes.position;
-    for (let i = 0; i < attr.count; i++) {
-      const x = attr.getX(i);
-      const pinFactor = THREE.MathUtils.clamp((x + 2.1) / 4.2, 0, 1);
-      const wave =
-        Math.sin(this.totalTime * 3.8 - x * 1.9) * 0.24 * pinFactor +
-        Math.cos(this.totalTime * 6.2 - x * 2.8) * 0.08 * pinFactor;
-      attr.setZ(i, this.flagBaseZ[i] + wave);
+    if (this.flagMesh && this.flagBaseZ) {
+      const attr = this.flagMesh.geometry.attributes.position;
+      for (let i = 0; i < attr.count; i++) {
+        const x = attr.getX(i);
+        const pinFactor = THREE.MathUtils.clamp((x + 1.9) / 3.8, 0, 1);
+        const wave =
+          Math.sin(this.totalTime * 3.8 - x * 1.9) * 0.22 * pinFactor +
+          Math.cos(this.totalTime * 6.2 - x * 2.8) * 0.08 * pinFactor;
+        attr.setZ(i, this.flagBaseZ[i] + wave);
+      }
+      attr.needsUpdate = true;
     }
-    attr.needsUpdate = true;
 
-    // Outpost warning beacons pulse urgently once disembark begins
+    // Emergency beacons pulse urgently once disembark begins
     const emergency =
       this.phase === 'disembark' ||
       this.phase === 'vr_removing' ||
-      this.phase === 'bunker_end';
-    const pulse = emergency ? 0.5 + 0.5 * Math.sin(this.totalTime * 7.5) : 0.4 + 0.4 * Math.sin(this.totalTime * 1.8);
-    this.outpost.beaconLights.forEach((l) => {
-      l.intensity = emergency ? 4 + pulse * 14 : 0;
+      this.phase === 'command_room' ||
+      this.phase === 'berm_combat';
+    const pulse = emergency
+      ? 0.5 + 0.5 * Math.sin(this.totalTime * 7.5)
+      : 0.4 + 0.4 * Math.sin(this.totalTime * 1.8);
+    this.beaconLights.forEach((l) => {
+      l.intensity = emergency ? 5 + pulse * 14 : 0;
     });
-    this.outpost.bunkerRedLight.intensity = emergency ? 8 + pulse * 14 : 3.5;
-
-    // Slight tense sway on ally inside bunker
-    this.outpost.allySilhouette.position.y =
-      Math.sin(this.totalTime * (emergency ? 4.5 : 1.5)) * 0.03;
+    if (this.shelterRedLight) {
+      this.shelterRedLight.intensity = emergency ? 7 + pulse * 12 : 2.5;
+    }
   }
 
   private updateConvoy(dt: number) {
     const isSurging =
       this.phase === 'disembark' ||
       this.phase === 'vr_removing' ||
-      this.phase === 'bunker_end';
+      this.phase === 'command_room' ||
+      this.phase === 'berm_combat';
     const isIdleTitle =
       this.phase === 'title' ||
       this.phase === 'intro_brother_a' ||
       this.phase === 'intro_brother_b';
 
-    let closestZ = 999;
+    let maxTruckX = -999;
 
     for (let i = 0; i < this.technicals.length; i++) {
       const t = this.technicals[i];
 
       if (t.destroyed) {
-        // Persistent rising black oil/fuel smoke column
         t.smokeTimer -= dt;
         if (t.smokeTimer <= 0) {
           t.smokeTimer = 0.24 + Math.random() * 0.16;
@@ -1142,16 +2419,7 @@ export class SandAndSignalEngine {
             4.2 + Math.random() * 2.2,
             (Math.random() - 0.5) * 1.2
           );
-          this.spawnParticle(
-            _v1,
-            _v2,
-            0x26211d,
-            1.6,
-            6.8,
-            3.6,
-            0.52,
-            2.1
-          );
+          this.spawnParticle(_v1, _v2, 0x26211d, 1.6, 6.8, 3.6, 0.52, 2.1);
           if (Math.random() > 0.55) {
             this.spawnParticle(
               _v1,
@@ -1168,70 +2436,66 @@ export class SandAndSignalEngine {
         continue;
       }
 
-      // Compute forward speed
+      // Compute forward speed East (+X) toward the Berm
       let targetSpeed = isIdleTitle
-        ? t.baseSpeed * 0.32
+        ? t.baseSpeed * 0.35
         : isSurging
-          ? 17.5
-          : t.baseSpeed * 1.25;
+          ? 16.5
+          : t.baseSpeed * 1.2;
 
-      const distToStop = t.pos.z - t.stopZ;
+      const distToStop = t.stopX - t.pos.x;
       if (distToStop <= 0.8) {
         targetSpeed = 0;
-      } else if (distToStop < 16) {
-        targetSpeed *= distToStop / 16;
+      } else if (distToStop < 15) {
+        targetSpeed *= distToStop / 15;
       }
 
       t.speed = THREE.MathUtils.damp(t.speed, targetSpeed, 2.8, dt);
 
       if (t.speed > 0.15) {
-        const dx = t.lateralTargetX - t.pos.x;
-        const desiredYaw = Math.PI + THREE.MathUtils.clamp(dx * 0.015, -0.35, 0.35);
-        t.yaw = THREE.MathUtils.damp(t.yaw, desiredYaw, 2.5, dt);
+        const dz = t.lateralTargetZ - t.pos.z;
+        // East is +PI/2; steering toward +Z decreases yaw toward 0, toward -Z increases yaw toward PI
+        const desiredYaw = Math.PI / 2 - THREE.MathUtils.clamp(dz * 0.025, -0.35, 0.35);
+        t.yaw = THREE.MathUtils.damp(t.yaw, desiredYaw, 2.6, dt);
 
         t.pos.x += Math.sin(t.yaw) * t.speed * dt;
         t.pos.z += Math.cos(t.yaw) * t.speed * dt;
 
-        // Loop convoy smoothly back in title screen so background never runs dry
-        if (isIdleTitle && t.pos.z < 105) {
-          t.pos.z = 210;
+        // Loop convoy smoothly back in title/intro scenes so the desert approach stays alive
+        if (isIdleTitle && t.pos.x > 16) {
+          t.pos.x = -92 - (i % 3) * 6;
         }
       }
 
-      // Ground & align truck slope to dunes
-      const gy = groundHeightAt(t.pos.x, t.pos.z);
+      // Ground & align truck slope directly against map.glb raycast surface
+      const gy = this.sampleMapHeight(t.pos.x, t.pos.z, _normalArr);
       t.pos.y = gy;
       t.rig.group.position.copy(t.pos);
 
-      groundNormalAt(t.pos.x, t.pos.z, _normalArr);
       _v1.set(_normalArr[0], _normalArr[1], _normalArr[2]);
       _quat.setFromUnitVectors(_up, _v1);
       t.rig.group.quaternion.copy(_quat);
       t.rig.group.rotateY(t.yaw);
 
-      // Spin rugged wheels proportionally to travel speed & sway whip antenna
       const wheelRot = t.speed * dt * 2.1;
       for (let w = 0; w < t.rig.wheels.length; w++) {
         t.rig.wheels[w].rotation.x += wheelRot;
       }
-      t.rig.antenna.rotation.x = Math.sin(this.totalTime * 6.5 + t.id) * 0.08 - t.speed * 0.012;
+      t.rig.antenna.rotation.x =
+        Math.sin(this.totalTime * 6.5 + t.id) * 0.08 - t.speed * 0.012;
       t.rig.antenna.rotation.z = Math.cos(this.totalTime * 5.2 + t.id) * 0.05;
 
-      // Kick up rolling Sahara dust plumes behind tires
+      // Kick up Sahara dust plumes trailing West (-X) behind tires
       if (t.speed > 1.4) {
         t.dustTimer -= dt;
         if (t.dustTimer <= 0) {
           t.dustTimer = isSurging ? 0.08 : 0.18;
           _v1.set(
-            t.pos.x - Math.sin(t.yaw) * 2.4 + (Math.random() - 0.5) * 1.1,
+            t.pos.x - Math.sin(t.yaw) * 2.5 + (Math.random() - 0.5) * 1.1,
             t.pos.y + 0.9,
-            t.pos.z - Math.cos(t.yaw) * 2.4 + (Math.random() - 0.5) * 1.1
+            t.pos.z - Math.cos(t.yaw) * 2.5 + (Math.random() - 0.5) * 1.1
           );
-          _v2.set(
-            (Math.random() - 0.5) * 1.6,
-            1.4 + Math.random() * 1.4,
-            1.1
-          );
+          _v2.set(-1.1, 1.4 + Math.random() * 1.3, (Math.random() - 0.5) * 1.6);
           this.spawnParticle(
             _v1,
             _v2,
@@ -1245,20 +2509,23 @@ export class SandAndSignalEngine {
         }
       }
 
-      // Disembark troops when halted during disembark phase (or close to berm)
       if (isSurging && !t.disembarked && distToStop <= 8.5) {
         this.disembarkFromTechnical(t);
       }
 
-      // Truck bed heavy machine gun opens fire once disembarked
+      // Truck bed heavy machine gun opens fire toward the Berm shelters
       if (isSurging && t.disembarked) {
         t.fireTimer -= dt;
         if (t.fireTimer <= 0) {
           t.fireTimer = 0.65 + Math.random() * 1.1;
           t.rig.muzzleFlash.visible = true;
           this.fireTracerFrom(
-            _v1.set(t.pos.x, t.pos.y + 2.15, t.pos.z - 0.4),
-            _v2.set((Math.random() - 0.5) * 16, groundHeightAt(0, BERM_Z) + 2.4 + Math.random() * 1.5, 0)
+            _v1.set(t.pos.x + 0.4, t.pos.y + 2.15, t.pos.z),
+            _v2.set(
+              BERM_CREST_X + 2 + Math.random() * 6,
+              3.4 + Math.random() * 2.2,
+              6 + Math.random() * 26
+            )
           );
           if (Math.random() > 0.35) this.sound.playGunshot();
         } else if (t.fireTimer < 0.55 && t.rig.muzzleFlash.visible) {
@@ -1266,11 +2533,17 @@ export class SandAndSignalEngine {
         }
       }
 
-      if (t.pos.z < closestZ) closestZ = t.pos.z;
+      if (t.pos.x > maxTruckX) maxTruckX = t.pos.x;
     }
 
-    // Trigger disembark if a surviving truck breaches close during drone_play before all missiles spent
-    if (this.phase === 'drone_play' && closestZ < 58 && this.missiles.length === 0) {
+    // Trigger disembark if a surviving truck closes within ~26m of the Berm during drone_play
+    if (
+      this.phase === 'drone_play' &&
+      maxTruckX > 24 &&
+      this.missiles.length === 0 &&
+      !this.activeMissile &&
+      this.impactHoldTimer <= 0
+    ) {
       this.triggerDisembarkPhase();
     }
   }
@@ -1279,41 +2552,59 @@ export class SandAndSignalEngine {
     t.disembarked = true;
     t.rig.gunner.visible = true;
 
-    // 3 hostile soldiers jump out from each surviving truck and advance toward the berm
+    // 3 hostile soldiers jump out and rush East (+X) toward the base of the Berm
     for (let s = 0; s < 3; s++) {
       const rig = createHostileSoldier(t.id * 3 + s);
       const sideOffset = (s - 1) * 1.9;
-      const sx = t.pos.x + sideOffset + (Math.random() - 0.5) * 1.2;
-      const sz = t.pos.z - 2.6 - Math.random() * 2.2;
-      const sy = groundHeightAt(sx, sz);
+      const sx = t.pos.x + 2.4 + Math.random() * 1.8;
+      const sz = t.pos.z + sideOffset + (Math.random() - 0.5) * 1.2;
+      const sy = this.sampleMapHeight(sx, sz);
       rig.group.position.set(sx, sy, sz);
-      rig.group.rotation.y = Math.PI;
+      rig.group.rotation.y = Math.PI / 2;
       this.scene.add(rig.group);
 
-      const targetX = t.pos.x * 0.72 + (s - 1) * 5.2;
-      const targetZ = 18 + Math.random() * 10;
+      const targetX = 45.5 + Math.random() * 4.0;
+      const targetZ = THREE.MathUtils.clamp(t.pos.z + (s - 1) * 4.2, 2, 42);
 
       this.soldiers.push({
+        id: 500 + t.id * 3 + s,
         rig,
         pos: new THREE.Vector3(sx, sy, sz),
-        targetPos: new THREE.Vector3(targetX, groundHeightAt(targetX, targetZ), targetZ),
+        targetPos: new THREE.Vector3(
+          targetX,
+          this.sampleMapHeight(targetX, targetZ),
+          targetZ
+        ),
         phase: Math.random() * Math.PI * 2,
-        speed: 4.5 + Math.random() * 1.8,
+        speed: 4.5 + Math.random() * 1.6,
         arrived: false,
         fireCooldown: 0.6 + Math.random() * 1.6,
         flashTimer: 0,
+        hp: 3,
+        dead: false,
+        deathProgress: 0,
+        flinchTimer: 0,
+        onBerm: false,
+        origColors: rig.bodyMaterials.map((m) => m.color.clone()),
       });
     }
   }
 
   private triggerDisembarkPhase() {
-    if (this.phase === 'disembark' || this.phase === 'vr_removing' || this.phase === 'bunker_end') {
+    if (
+      this.phase === 'disembark' ||
+      this.phase === 'vr_removing' ||
+      this.phase === 'command_room' ||
+      this.phase === 'berm_combat' ||
+      this.phase === 'prologue_cleared' ||
+      this.phase === 'player_dead'
+    ) {
       return;
     }
     this.setPhase('disembark');
     this.setSubtitle(
       'Command',
-      'Four technicals made it through—they are disembarking on the wire. Get off the VR feed and grab your rifle.',
+      'Four technicals broke through—they are disembarking below the Berm. Pull off the headset.',
       6.0
     );
   }
@@ -1321,6 +2612,32 @@ export class SandAndSignalEngine {
   private updateSoldiers(dt: number) {
     for (let i = 0; i < this.soldiers.length; i++) {
       const s = this.soldiers[i];
+
+      if (s.dead) {
+        if (s.deathProgress < 1) {
+          s.deathProgress = Math.min(1, s.deathProgress + dt * 3.8);
+          const ease = 1 - Math.pow(1 - s.deathProgress, 3);
+          s.rig.group.rotation.z = -Math.PI * 0.46 * ease;
+          s.rig.group.position.y = s.pos.y - 0.12 * ease;
+          s.rig.muzzleFlash.visible = false;
+        }
+        continue;
+      }
+
+      if (s.flinchTimer > 0) {
+        s.flinchTimer -= dt;
+        const flinch = s.flinchTimer / 0.16;
+        s.rig.torso.rotation.x = -0.32 * flinch;
+        if (s.flinchTimer <= 0) {
+          s.rig.torso.rotation.x = 0;
+          s.rig.bodyMaterials.forEach((m, idx) => {
+            m.emissive.setHex(0x000000);
+            m.emissiveIntensity = 0;
+            m.color.copy(s.origColors[idx]);
+          });
+        }
+      }
+
       if (!s.arrived) {
         _v1.subVectors(s.targetPos, s.pos);
         _v1.y = 0;
@@ -1333,20 +2650,26 @@ export class SandAndSignalEngine {
           _v1.divideScalar(dist);
           s.pos.x += _v1.x * s.speed * dt;
           s.pos.z += _v1.z * s.speed * dt;
-          s.pos.y = groundHeightAt(s.pos.x, s.pos.z);
+          s.pos.y = this.sampleMapHeight(s.pos.x, s.pos.z);
           s.rig.group.position.copy(s.pos);
           s.rig.group.rotation.y = Math.atan2(_v1.x, _v1.z);
 
-          // Procedural run stride animation
           s.phase += dt * 11.5;
           const swing = Math.sin(s.phase) * 0.62;
           s.rig.leftLeg.rotation.x = swing;
           s.rig.rightLeg.rotation.x = -swing;
           s.rig.torso.position.y = 0.85 + Math.abs(Math.cos(s.phase)) * 0.08;
         }
+      } else if (s.onBerm) {
+        // Face player directly across the yard
+        s.rig.group.rotation.y = Math.atan2(
+          this.playerPos.x - s.pos.x,
+          this.playerPos.z - s.pos.z
+        );
+        s.rig.torso.position.y = 0.86;
       } else {
-        s.rig.group.rotation.y = Math.atan2(-s.pos.x, -s.pos.z);
-        s.rig.torso.position.y = 0.72; // slight firing crouch
+        s.rig.group.rotation.y = Math.atan2(BERM_CREST_X - s.pos.x, 18 - s.pos.z);
+        s.rig.torso.position.y = 0.72;
       }
 
       if (s.flashTimer > 0) {
@@ -1354,36 +2677,136 @@ export class SandAndSignalEngine {
         if (s.flashTimer <= 0) s.rig.muzzleFlash.visible = false;
       }
 
+      if (this.phase === 'prologue_cleared' || this.phase === 'player_dead') continue;
+
       s.fireCooldown -= dt;
       if (s.fireCooldown <= 0) {
-        s.fireCooldown = 1.1 + Math.random() * 2.1;
+        s.fireCooldown = s.onBerm ? 1.8 + Math.random() * 2.4 : 1.1 + Math.random() * 2.1;
         s.rig.muzzleFlash.visible = true;
         s.flashTimer = 0.08;
-        this.fireTracerFrom(
-          _v1.set(s.pos.x, s.pos.y + 1.35, s.pos.z - 0.5),
-          _v2.set((Math.random() - 0.5) * 18, groundHeightAt(0, BERM_Z) + 2.2 + Math.random() * 1.4, -0.5)
-        );
-        if (Math.random() > 0.55) this.sound.playGunshot();
+        if (s.onBerm) {
+          const aimX = this.camera.position.x;
+          const aimY = this.camera.position.y - 0.1;
+          const aimZ = this.camera.position.z;
+          const ox = s.pos.x + 0.4;
+          const oy = s.pos.y + 1.38;
+          const oz = s.pos.z;
+          const ddx = aimX - ox;
+          const ddy = aimY - oy;
+          const ddz = aimZ - oz;
+          const totalDist = Math.hypot(ddx, ddy, ddz);
+          const wallDist =
+            totalDist > 0.1
+              ? this.raycastSolidWalls(
+                  ox,
+                  oy,
+                  oz,
+                  ddx / totalDist,
+                  ddy / totalDist,
+                  ddz / totalDist,
+                  totalDist
+                )
+              : Infinity;
+          const hasLos = this.phase === 'berm_combat' && wallDist >= totalDist - 0.15;
+
+          let scoredHit = false;
+          if (hasLos && this.losExposedTime > 0.65) {
+            const dist = Math.hypot(aimX - s.pos.x, aimZ - s.pos.z);
+            // Distance-scaled KA accuracy (~13% at typical 35m yard range)
+            const distFactor = THREE.MathUtils.clamp(0.24 - (dist - 14) * 0.0042, 0.06, 0.24);
+            const crouchMult = this.crouching ? 0.72 : 1.0;
+            const stanceMult = this.playerSprinting ? 0.62 : this.playerMoving ? 1.0 : 1.35;
+            scoredHit = Math.random() < distFactor * stanceMult * crouchMult;
+          }
+
+          if (scoredHit) {
+            this.fireTracerFrom(
+              _v1.set(ox, oy, oz),
+              _v2.set(aimX, aimY, aimZ)
+            );
+            this.applyPlayerDamage(this.kaDamage, 'KA');
+          } else {
+            this.fireTracerFrom(
+              _v1.set(ox, oy, oz),
+              _v2.set(
+                aimX + (Math.random() - 0.5) * 6.5,
+                aimY - 0.1 + (Math.random() - 0.5) * 1.8,
+                aimZ + (Math.random() - 0.5) * 6.5
+              )
+            );
+          }
+        } else {
+          this.fireTracerFrom(
+            _v1.set(s.pos.x + 0.4, s.pos.y + 1.35, s.pos.z),
+            _v2.set(
+              BERM_CREST_X + 2 + Math.random() * 7,
+              3.2 + Math.random() * 2.4,
+              4 + Math.random() * 30
+            )
+          );
+        }
+        if (Math.random() > 0.52) this.sound.playGunshot();
       }
     }
   }
 
   private fireTracerFrom(origin: THREE.Vector3, target: THREE.Vector3) {
     if (this.tracers.length > 26) return;
+    const speed = 92;
+    const dir = _v3.subVectors(target, origin);
+    const totalLen = Math.max(0.01, dir.length());
+    dir.divideScalar(totalLen);
+
+    // Compute exact stop distance against solid walls and terrain so tracers NEVER clip through cover
+    const maxTravel = Math.min(totalLen, 96);
+    let stopDist = maxTravel;
+    let hitSolid = false;
+
+    const wallDist = this.raycastSolidWalls(
+      origin.x,
+      origin.y,
+      origin.z,
+      dir.x,
+      dir.y,
+      dir.z,
+      maxTravel
+    );
+    if (wallDist < stopDist) {
+      stopDist = wallDist;
+      hitSolid = true;
+    }
+
+    // Coarse terrain height check along the ray segment
+    if (this.usingCustomMap && this.heightGrid) {
+      for (let t = 2.0; t < stopDist; t += 2.0) {
+        const rx = origin.x + dir.x * t;
+        const ry = origin.y + dir.y * t;
+        const rz = origin.z + dir.z * t;
+        if (ry <= this.sampleMapHeight(rx, rz)) {
+          stopDist = t;
+          hitSolid = true;
+          break;
+        }
+      }
+    }
+
+    const stopPos = origin.clone().addScaledVector(dir, stopDist);
     const mesh = new THREE.Mesh(
-      new THREE.BoxGeometry(0.11, 0.11, 3.2),
+      new THREE.BoxGeometry(0.11, 0.11, Math.min(3.2, Math.max(0.4, stopDist))),
       new THREE.MeshBasicMaterial({ color: 0xffd166 })
     );
     mesh.position.copy(origin);
-    mesh.lookAt(target);
+    mesh.lookAt(stopPos);
     this.scene.add(mesh);
-    const dir = _v3.subVectors(target, origin).normalize();
+
     this.tracers.push({
       mesh,
       pos: origin.clone(),
-      vel: dir.clone().multiplyScalar(92),
+      vel: dir.clone().multiplyScalar(speed),
       age: 0,
-      maxAge: 0.65,
+      maxAge: Math.min(0.68, stopDist / speed),
+      hitSolid,
+      stopPos,
     });
   }
 
@@ -1394,6 +2817,18 @@ export class SandAndSignalEngine {
       tr.pos.addScaledVector(tr.vel, dt);
       tr.mesh.position.copy(tr.pos);
       if (tr.age >= tr.maxAge) {
+        if (tr.hitSolid) {
+          this.spawnParticle(
+            tr.stopPos,
+            _v2.set((Math.random() - 0.5) * 1.4, 1.1, (Math.random() - 0.5) * 1.4),
+            0xc8bca6,
+            0.35,
+            1.1,
+            0.25,
+            0.48,
+            0.32
+          );
+        }
         this.scene.remove(tr.mesh);
         this.tracers.splice(i, 1);
       }
@@ -1401,11 +2836,66 @@ export class SandAndSignalEngine {
   }
 
   private updateMissiles(dt: number) {
+    this.missileStaticBurst = THREE.MathUtils.damp(this.missileStaticBurst, 0, 5.5, dt);
+
+    if (this.impactHoldTimer > 0) {
+      this.impactHoldTimer -= dt;
+      if (this.impactHoldTimer <= 0) {
+        this.missileStaticBurst = 0.85;
+        if (this.phase === 'drone_play' && this.ammo === 0) {
+          this.triggerDisembarkPhase();
+        }
+      }
+    }
+
     for (let i = this.missiles.length - 1; i >= 0; i--) {
       const m = this.missiles[i];
       m.age += dt;
+      const isPlayerGuided = m === this.activeMissile;
 
-      if (m.targetId !== null) {
+      if (isPlayerGuided) {
+        // Camera-basis steering so Mouse / WASD always steer intuitively relative to the nose view
+        let fwdX = m.targetPoint.x - m.pos.x;
+        let fwdZ = m.targetPoint.z - m.pos.z;
+        const fLen = Math.hypot(fwdX, fwdZ);
+        if (fLen > 0.2) {
+          fwdX /= fLen;
+          fwdZ /= fLen;
+        } else {
+          fwdX = -1;
+          fwdZ = 0;
+        }
+        const rightX = -fwdZ;
+        const rightZ = fwdX;
+
+        let steerRight = 0;
+        let steerFwd = 0;
+        if (Math.abs(this.pointerNdc.x) > 0.04) steerRight += this.pointerNdc.x;
+        if (Math.abs(this.pointerNdc.y) > 0.04) steerFwd += this.pointerNdc.y;
+        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) steerRight += 1;
+        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) steerRight -= 1;
+        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) steerFwd += 1;
+        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) steerFwd -= 1;
+
+        const steerSpeed = 48;
+        m.targetPoint.x += (rightX * steerRight + fwdX * steerFwd) * steerSpeed * dt;
+        m.targetPoint.z += (rightZ * steerRight + fwdZ * steerFwd) * steerSpeed * dt;
+        m.targetPoint.x = THREE.MathUtils.clamp(m.targetPoint.x, -108, 60);
+        m.targetPoint.z = THREE.MathUtils.clamp(m.targetPoint.z, -16, 62);
+        m.targetPoint.y = this.sampleMapHeight(m.targetPoint.x, m.targetPoint.z) + 0.5;
+
+        const boost =
+          this.boostHeldMouse ||
+          this.keys.has('Space') ||
+          this.keys.has('ShiftLeft') ||
+          this.keys.has('ShiftRight');
+        this.missileBoosting = boost;
+        const targetSpd = boost ? 68 : 30;
+        this.missileSpeed = THREE.MathUtils.damp(this.missileSpeed, targetSpd, 4.5, dt);
+        if (boost) {
+          this.cameraShake = Math.max(this.cameraShake, 0.22);
+        }
+      } else if (m.targetId !== null) {
         const t = this.technicals[m.targetId];
         if (t && !t.destroyed) {
           m.targetPoint.set(t.pos.x, t.pos.y + 1.1, t.pos.z);
@@ -1414,23 +2904,52 @@ export class SandAndSignalEngine {
 
       _v1.subVectors(m.targetPoint, m.pos);
       const dist = _v1.length();
-      if (dist < 3.6 || m.age > 5.0 || m.pos.y <= groundHeightAt(m.pos.x, m.pos.z) + 0.6) {
-        this.detonateAt(m.pos, m.targetId);
+      const groundAtM = this.sampleMapHeight(m.pos.x, m.pos.z);
+      if (isPlayerGuided) {
+        this.missileTti = Math.max(0, dist / Math.max(10, this.missileSpeed));
+      }
+
+      // Direct proximity check against vehicles for crisp manual hits
+      let hitTruckId: number | null = m.targetId;
+      let directHit = false;
+      for (let k = 0; k < this.technicals.length; k++) {
+        const t = this.technicals[k];
+        if (!t.destroyed && t.pos.distanceTo(m.pos) < 3.6) {
+          hitTruckId = t.id;
+          directHit = true;
+          break;
+        }
+      }
+
+      if (directHit || dist < 2.8 || m.age > 9.0 || m.pos.y <= groundAtM + 0.7) {
+        this.detonateAt(m.pos, hitTruckId);
         this.scene.remove(m.mesh);
         this.missiles.splice(i, 1);
+        if (isPlayerGuided) {
+          this.activeMissile = null;
+          this.missileBoosting = false;
+          this.boostHeldMouse = false;
+          this.missileTti = 0;
+          this.impactHoldTimer = 1.05;
+          this.impactHoldTarget.copy(m.pos);
+          this.impactHoldPos.set(m.pos.x + 18, m.pos.y + 24, m.pos.z + 18);
+          this.missileStaticBurst = 0.7;
+        }
         continue;
       }
 
       _v1.divideScalar(dist);
-      m.vel.lerp(_v1.multiplyScalar(96), Math.min(1, dt * 7.5));
+      const desiredVel = _v1.multiplyScalar(isPlayerGuided ? this.missileSpeed : 96);
+      m.vel.lerp(desiredVel, Math.min(1, dt * (isPlayerGuided ? 6.5 : 7.5)));
       m.pos.addScaledVector(m.vel, dt);
       m.mesh.position.copy(m.pos);
+      m.mesh.visible = !isPlayerGuided; // hide nose cylinder from its own camera
       _v2.copy(m.pos).add(m.vel);
       m.mesh.lookAt(_v2);
 
       m.trailTimer -= dt;
       if (m.trailTimer <= 0) {
-        m.trailTimer = 0.025;
+        m.trailTimer = 0.03;
         this.spawnParticle(
           m.pos,
           _v3.set(0, 0.8, 0),
@@ -1438,19 +2957,10 @@ export class SandAndSignalEngine {
           0.95,
           3.4,
           1.1,
-          0.52,
+          0.48,
           0.6
         );
       }
-    }
-
-    // Once all 3 missiles have detonated, transition cleanly into the disembark sequence
-    if (
-      this.phase === 'drone_play' &&
-      this.ammo === 0 &&
-      this.missiles.length === 0
-    ) {
-      this.triggerDisembarkPhase();
     }
   }
 
@@ -1462,7 +2972,6 @@ export class SandAndSignalEngine {
     this.blastLight.intensity = 180;
     this.sound.playExplosion(pos.distanceTo(this.dronePos));
 
-    // Realistic gritty dirt/soot blast column + hot brief core flash
     for (let k = 0; k < 22; k++) {
       const ang = Math.random() * Math.PI * 2;
       const spd = 2.5 + Math.random() * 13;
@@ -1485,7 +2994,6 @@ export class SandAndSignalEngine {
       );
     }
 
-    // Expanding horizontal shockwave dust ring
     const swMesh = new THREE.Mesh(
       new THREE.RingGeometry(0.6, 1.8, 28),
       new THREE.MeshBasicMaterial({
@@ -1497,11 +3005,10 @@ export class SandAndSignalEngine {
       })
     );
     swMesh.rotation.x = -Math.PI / 2;
-    swMesh.position.set(pos.x, groundHeightAt(pos.x, pos.z) + 0.35, pos.z);
+    swMesh.position.set(pos.x, this.sampleMapHeight(pos.x, pos.z) + 0.35, pos.z);
     this.scene.add(swMesh);
     this.shockwaves.push({ mesh: swMesh, age: 0, maxAge: 0.9, maxRadius: 14 });
 
-    // Check direct hit OR generous blast radius (11.5m)
     let hitTruck: TechnicalState | null = null;
     if (targetId !== null) {
       const t = this.technicals[targetId];
@@ -1532,7 +3039,6 @@ export class SandAndSignalEngine {
         m.emissive.setHex(0x000000);
         m.roughness = 0.95;
       });
-      // Dramatic wreck tilt
       hitTruck.rig.bodyGroup.rotation.z = (hitTruck.id % 2 === 0 ? 1 : -1) * 0.16;
       hitTruck.rig.bodyGroup.rotation.x = -0.07;
     }
@@ -1587,23 +3093,26 @@ export class SandAndSignalEngine {
       this.phase === 'intro_brother_a' ||
       this.phase === 'intro_brother_b'
     ) {
-      // Sweeping cinematic patrol over the Southern Wall overlooking the Sahara flats
-      const sway = Math.sin(this.totalTime * 0.22) * 18;
-      this.dronePos.set(sway, 38 + Math.sin(this.totalTime * 0.35) * 2.2, 16);
+      // Sweeping patrol over the Moroccan outpost, Berm shelters, and desert valley facing West
+      const sway = Math.sin(this.totalTime * 0.22) * 14;
+      this.dronePos.set(66, 30 + Math.sin(this.totalTime * 0.35) * 1.8, 18 + sway * 0.6);
       this.drone.group.visible = true;
       this.drone.group.position.copy(this.dronePos);
       this.drone.group.rotation.set(
-        0.05,
-        Math.cos(this.totalTime * 0.22) * 0.14,
-        -Math.cos(this.totalTime * 0.22) * 0.18
+        0.04,
+        -Math.PI / 2 + Math.cos(this.totalTime * 0.22) * 0.12,
+        Math.cos(this.totalTime * 0.22) * 0.14
       );
 
       if (this.phase === 'intro_brother_a') {
-        _v1.set(-34, 48, -12);
-        _camTarget.set(18, 8, 120);
+        _v1.set(118, 34, 52);
+        _camTarget.set(22, 4, 16);
+      } else if (this.phase === 'intro_brother_b') {
+        _v1.set(76, 15, 25);
+        _camTarget.set(18, 3, 18);
       } else {
-        _v1.set(sway * 0.72 - 14, 45, -2);
-        _camTarget.set(sway * 0.3, 6, 118);
+        _v1.set(108, 28, 46 + sway * 0.55);
+        _camTarget.set(16, 4, 18);
       }
       this.camera.position.lerp(_v1, Math.min(1, dt * 2.2));
       this.camera.lookAt(_camTarget);
@@ -1613,98 +3122,136 @@ export class SandAndSignalEngine {
     }
 
     if (this.phase === 'drone_play') {
-      // Realistic first-person FPV / recon-strike drone flight
-      let moveX = 0;
-      let moveZ = 0;
-      let moveY = 0;
-      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveX += 1;
-      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveX -= 1;
-      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveZ += 1;
-      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveZ -= 1;
-      if (this.keys.has('KeyE')) moveY += 1;
-      if (this.keys.has('KeyQ')) moveY -= 1;
-
-      const maxSpd = 42;
-      this.droneVel.x = THREE.MathUtils.damp(this.droneVel.x, moveX * maxSpd, 4.2, dt);
-      this.droneVel.z = THREE.MathUtils.damp(this.droneVel.z, moveZ * maxSpd, 4.2, dt);
-      this.droneVel.y = THREE.MathUtils.damp(this.droneVel.y, moveY * 24, 4.5, dt);
-
-      // Gentle battery drain under throttle
-      const throttleLoad = 0.014 + this.droneVel.length() * 0.0008;
-      this.batteryVolts = Math.max(13.2, this.batteryVolts - throttleLoad * dt);
-
-      this.dronePos.addScaledVector(this.droneVel, dt);
-      this.dronePos.x = THREE.MathUtils.clamp(this.dronePos.x, -PLAY_HALF_WIDTH, PLAY_HALF_WIDTH);
-      this.dronePos.z = THREE.MathUtils.clamp(this.dronePos.z, MIN_DRONE_Z, MAX_DRONE_Z);
-      const minFloor = groundHeightAt(this.dronePos.x, this.dronePos.z) + 14;
-      this.dronePos.y = THREE.MathUtils.clamp(this.dronePos.y, minFloor, 94);
-
-      // True FPV horizon roll & nose-dive pitch inertia (like real war-footage quadcopter feeds)
-      const targetRoll = this.cameraMode === 'fpv' ? -this.droneVel.x * 0.0065 : -this.droneVel.x * 0.0018;
-      const targetPitch = this.cameraMode === 'fpv' ? -0.22 - this.droneVel.z * 0.003 : -0.24;
-      this.droneRoll = THREE.MathUtils.damp(this.droneRoll, targetRoll, 6.2, dt);
-      this.dronePitch = THREE.MathUtils.damp(this.dronePitch, targetPitch, 5.5, dt);
-      this.droneYaw = THREE.MathUtils.damp(this.droneYaw, this.droneVel.x * 0.0035, 4.5, dt);
-
-      // Hide exterior drone mesh completely in first-person FPV feed
+      // Autonomous slow high-altitude loiter orbit (player controls camera gimbal, NOT flight)
+      const prevX = this.dronePos.x;
+      const prevZ = this.dronePos.z;
+      this.loiterAngle += dt * 0.085;
+      const orbitX = -4 + Math.cos(this.loiterAngle) * 34;
+      const orbitZ = 18 + Math.sin(this.loiterAngle) * 24;
+      const orbitY = 78 + Math.sin(this.totalTime * 0.25) * 2.4;
+      this.dronePos.set(orbitX, orbitY, orbitZ);
+      this.droneVel.set(
+        (orbitX - prevX) / Math.max(0.001, dt),
+        0,
+        (orbitZ - prevZ) / Math.max(0.001, dt)
+      );
+      this.batteryVolts = Math.max(13.2, this.batteryVolts - 0.008 * dt);
       this.drone.group.visible = false;
 
-      // Subtle motor vibration micro-jitter proportional to speed
-      const vibAmp = this.cameraMode === 'fpv' ? 0.04 + this.droneVel.length() * 0.0015 : 0.015;
-      const vibX = Math.sin(this.totalTime * 68) * vibAmp + shakeX * 0.55;
-      const vibY = Math.cos(this.totalTime * 81) * vibAmp + shakeY * 0.55;
+      if (this.activeMissile) {
+        // MW2 Predator Missile nose camera
+        const m = this.activeMissile;
+        this.camera.position.set(
+          m.pos.x + shakeX * 0.35,
+          m.pos.y + shakeY * 0.35,
+          m.pos.z
+        );
+        this.camera.lookAt(m.targetPoint);
+        const targetFov = this.missileBoosting ? 68 : 56;
+        this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 8, dt);
+        this.camera.updateProjectionMatrix();
+        this.droneRoll = 0;
+        this.dronePitch = -Math.atan2(
+          m.pos.y - m.targetPoint.y,
+          Math.max(1, Math.hypot(m.pos.x - m.targetPoint.x, m.pos.z - m.targetPoint.z))
+        );
+        this.droneYaw = Math.atan2(m.targetPoint.z - m.pos.z, m.targetPoint.x - m.pos.x);
+        this.signalQuality = 0.94;
+        this.lockedTargetId = null;
+        return;
+      }
 
+      if (this.impactHoldTimer > 0) {
+        // Brief dramatic hold over the smoking blast crater
+        this.camera.position.set(
+          this.impactHoldPos.x + shakeX * 0.55,
+          this.impactHoldPos.y + shakeY * 0.55,
+          this.impactHoldPos.z
+        );
+        this.camera.lookAt(this.impactHoldTarget);
+        this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 48, 5, dt);
+        this.camera.updateProjectionMatrix();
+        this.signalQuality = 0.72;
+        this.lockedTargetId = null;
+        return;
+      }
+
+      // Camera-basis gimbal pan via WASD / Arrow keys (and gentle hover edge slew)
+      let fwdX = this.camLookTarget.x - this.dronePos.x;
+      let fwdZ = this.camLookTarget.z - this.dronePos.z;
+      const fLen = Math.hypot(fwdX, fwdZ);
+      if (fLen > 0.5) {
+        fwdX /= fLen;
+        fwdZ /= fLen;
+      } else {
+        fwdX = -1;
+        fwdZ = 0;
+      }
+      const rightX = -fwdZ;
+      const rightZ = fwdX;
+
+      let panR = 0;
+      let panF = 0;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) panR += 1;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) panR -= 1;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) panF += 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) panF -= 1;
+
+      if (Math.abs(this.pointerNdc.x) > 0.62) {
+        panR += (this.pointerNdc.x - Math.sign(this.pointerNdc.x) * 0.62) * 1.6;
+      }
+      if (Math.abs(this.pointerNdc.y) > 0.62) {
+        panF += (this.pointerNdc.y - Math.sign(this.pointerNdc.y) * 0.62) * 1.6;
+      }
+
+      const panSpeed = 52;
+      this.camLookTarget.x += (rightX * panR + fwdX * panF) * panSpeed * dt;
+      this.camLookTarget.z += (rightZ * panR + fwdZ * panF) * panSpeed * dt;
+      this.camLookTarget.x = THREE.MathUtils.clamp(this.camLookTarget.x, -102, 58);
+      this.camLookTarget.z = THREE.MathUtils.clamp(this.camLookTarget.z, -14, 58);
+      this.camLookTarget.y = this.sampleMapHeight(this.camLookTarget.x, this.camLookTarget.z) + 1.2;
+
+      const vibAmp = this.cameraMode === 'fpv' ? 0.03 : 0.012;
       this.camera.position.set(
-        this.dronePos.x + vibX,
-        this.dronePos.y + vibY,
+        this.dronePos.x + Math.sin(this.totalTime * 52) * vibAmp + shakeX * 0.4,
+        this.dronePos.y + Math.cos(this.totalTime * 64) * vibAmp + shakeY * 0.4,
         this.dronePos.z
       );
+      this.camera.lookAt(this.camLookTarget);
 
-      // Aim smoothly across terrain toward pointer with authentic FPV forward-down look
-      const panScaleX = this.cameraMode === 'fpv' ? 42 : 34;
-      const panScaleY = this.cameraMode === 'fpv' ? 24 : 18;
-      _camTarget.set(
-        this.dronePos.x - this.pointerNdc.x * panScaleX,
-        Math.max(-2, this.dronePos.y * 0.14 - 4 + this.pointerNdc.y * panScaleY),
-        this.dronePos.z + (this.cameraMode === 'fpv' ? 92 : 112)
-      );
-      this.camera.lookAt(_camTarget);
-      // Apply real physical FPV bank roll around camera forward axis
-      this.camera.rotateZ(this.droneRoll);
-
-      const targetFov = this.cameraMode === 'fpv' ? 72 : 31;
+      const targetFov = this.cameraMode === 'fpv' ? 54 : 26;
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5.2, dt);
       this.camera.updateProjectionMatrix();
 
-      // Dynamic realistic RSSI link variation (dips slightly when flying far or very low)
-      const distPenalty = Math.max(0, (this.dronePos.z - 60) * 0.08);
-      const lowAltPenalty = this.dronePos.y < 24 ? (24 - this.dronePos.y) * 0.9 : 0;
-      this.signalQuality = THREE.MathUtils.clamp(
-        1 - (distPenalty + lowAltPenalty) * 0.012,
-        0.58,
-        1
+      this.droneRoll = 0;
+      this.dronePitch = -Math.atan2(
+        this.dronePos.y - this.camLookTarget.y,
+        Math.max(1, Math.hypot(this.dronePos.x - this.camLookTarget.x, this.dronePos.z - this.camLookTarget.z))
       );
+      this.droneYaw = Math.atan2(
+        this.camLookTarget.z - this.dronePos.z,
+        this.camLookTarget.x - this.dronePos.x
+      );
+      this.signalQuality = 0.96;
 
       this.updateLockOn();
       return;
     }
 
     if (this.phase === 'disembark') {
-      // Hold dramatic elevated feed focused on surviving technicals disembarking near the Berm
-      _v1.set(16 + shakeX, 34 + shakeY, 82);
-      _camTarget.set(0, 3, 32);
+      // Dramatic hold framing the halted trucks & disembarking squads rushing the Berm
+      _v1.set(12 + shakeX, 27 + shakeY, 54);
+      _camTarget.set(38, 3, 21);
       this.drone.group.visible = false;
       this.camera.position.lerp(_v1, Math.min(1, dt * 2.2));
       this.camera.lookAt(_camTarget);
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 52, 2.5, dt);
       this.camera.updateProjectionMatrix();
 
-      // Degrade VR drone video feed tension smoothly, prompt user to remove headset
       this.signalQuality = THREE.MathUtils.clamp(1 - this.phaseTime / 5.2, 0.12, 1);
       if (this.phaseTime >= 2.2) {
         this.promptRemoveVr = true;
       }
-      // Also auto-proceed after ~8.5s so narrative flows smoothly even without pressing F
       if (this.phaseTime >= 8.5) {
         this.triggerRemoveVr();
       }
@@ -1716,50 +3263,414 @@ export class SandAndSignalEngine {
       const duration = 2.0;
       this.vrProgress = THREE.MathUtils.clamp(this.phaseTime / duration, 0, 1);
 
-      // Snap camera inside the sandbagged central command bunker looking South out the slit
-      const b = this.outpost.bunkerOrigin;
+      // Wake up seated in the Server / Command Room chair and rise toward standing height facing the desk
       const riseEase = 1 - Math.pow(1 - this.vrProgress, 3);
-      this.camera.position.set(
-        b.x + shakeX * 0.25,
-        b.y + 1.48 + riseEase * 0.16 + shakeY * 0.25,
-        b.z + 1.38
-      );
-      this.camera.lookAt(b.x, b.y + 1.72 + (1 - riseEase) * 0.25, b.z + 45);
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 64, 4, dt);
+      _v1.set(102.0, 3.68, 20.55);
+      _v2.set(102.0, 4.15, 20.15);
+      this.camera.position.lerpVectors(_v1, _v2, riseEase);
+      this.camera.position.x += shakeX * 0.14;
+      this.camera.position.y += shakeY * 0.14;
+      this.camera.lookAt(102.0, 3.35 + (1 - riseEase) * 0.25, 22.0);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 66, 4, dt);
       this.camera.updateProjectionMatrix();
 
       if (this.vrProgress >= 1) {
-        this.setPhase('bunker_end');
+        this.playerPos.set(102.0, 4.15, 20.15);
+        this.playerYaw = Math.PI;
+        this.playerPitch = -0.16;
+        this.setPhase('command_room');
       }
       return;
     }
 
-    if (this.phase === 'bunker_end') {
+    if (this.phase === 'command_room' || this.phase === 'berm_combat') {
       this.drone.group.visible = false;
-      const b = this.outpost.bunkerOrigin;
-      const breath = Math.sin(this.totalTime * 1.6) * 0.015;
-      this.camera.position.set(
-        b.x + shakeX * 0.12,
-        b.y + 1.64 + breath + shakeY * 0.12,
-        b.z + 1.38
+      this.updatePlayerAndRifle(dt, shakeX, shakeY);
+      return;
+    }
+
+    if (this.phase === 'prologue_cleared') {
+      this.drone.group.visible = false;
+      this.damageFlash = THREE.MathUtils.damp(this.damageFlash, 0, 4.5, dt);
+      const breath = Math.sin(this.totalTime * 1.4) * 0.014;
+      this.camera.position.set(this.playerPos.x, this.playerPos.y + breath, this.playerPos.z);
+      this.camera.rotation.set(
+        THREE.MathUtils.damp(this.camera.rotation.x, -0.04, 2.0, dt),
+        this.playerYaw,
+        0
       );
-      const lookX = Math.sin(this.bunkerLookYaw) * 40;
-      const lookY = b.y + 1.7 + Math.sin(this.bunkerLookPitch) * 20;
-      const lookZ = b.z + Math.cos(this.bunkerLookYaw) * 40;
-      this.camera.lookAt(lookX, lookY, lookZ);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 62, 2.5, dt);
+      this.camera.updateProjectionMatrix();
+      if (this.rifleVm) {
+        this.rifleVm.group.position.lerp(_v1.set(0.21, -0.24, -0.34), Math.min(1, dt * 4));
+        this.rifleVm.muzzleFlash.visible = false;
+      }
+      if (this.rifleLight) this.rifleLight.intensity = 0;
+      return;
+    }
+
+    if (this.phase === 'player_dead') {
+      this.drone.group.visible = false;
+      this.damageFlash = THREE.MathUtils.damp(this.damageFlash, 0.55, 2.5, dt);
+      const floorY = this.sampleMapHeight(this.playerPos.x, this.playerPos.z) + 0.34;
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, floorY, 5.0, dt);
+      this.camera.rotation.set(
+        THREE.MathUtils.damp(this.camera.rotation.x, 0.24, 4.0, dt),
+        this.playerYaw,
+        THREE.MathUtils.damp(this.camera.rotation.z, -0.48, 4.0, dt)
+      );
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 54, 3.0, dt);
+      this.camera.updateProjectionMatrix();
+      if (this.rifleVm) {
+        this.rifleVm.group.position.lerp(_v1.set(0.24, -0.45, -0.36), Math.min(1, dt * 5));
+        this.rifleVm.muzzleFlash.visible = false;
+      }
+      if (this.rifleLight) this.rifleLight.intensity = 0;
+    }
+  }
+
+  private resolveWallCollisions(x: number, z: number, radius: number): [number, number] {
+    let px = x;
+    let pz = z;
+    for (let i = 0; i < this.wallBoxes.length; i++) {
+      const b = this.wallBoxes[i];
+      const cx = THREE.MathUtils.clamp(px, b.minX, b.maxX);
+      const cz = THREE.MathUtils.clamp(pz, b.minZ, b.maxZ);
+      const dx = px - cx;
+      const dz = pz - cz;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < radius * radius) {
+        if (distSq > 0.00001) {
+          const dist = Math.sqrt(distSq);
+          const push = radius - dist;
+          px += (dx / dist) * push;
+          pz += (dz / dist) * push;
+        } else {
+          // Inside box center fallback: push along shallowest axis
+          const penL = px - b.minX;
+          const penR = b.maxX - px;
+          const penT = pz - b.minZ;
+          const penB = b.maxZ - pz;
+          const minPen = Math.min(penL, penR, penT, penB);
+          if (minPen === penL) px = b.minX - radius;
+          else if (minPen === penR) px = b.maxX + radius;
+          else if (minPen === penT) pz = b.minZ - radius;
+          else pz = b.maxZ + radius;
+        }
+      }
+    }
+    return [px, pz];
+  }
+
+  private updatePlayerAndRifle(dt: number, shakeX: number, shakeY: number) {
+    this.droneRearmSec = Math.max(0, this.droneRearmSec - dt);
+    this.fireCooldown = Math.max(0, this.fireCooldown - dt);
+    this.rifleRecoil = THREE.MathUtils.damp(this.rifleRecoil, 0, 14, dt);
+    this.damageFlash = THREE.MathUtils.damp(this.damageFlash, 0, 4.8, dt);
+
+    if (this.hitMarkerTimer > 0) {
+      this.hitMarkerTimer -= dt;
+      if (this.hitMarkerTimer <= 0) this.hitMarker = 'none';
+    }
+
+    if (this.reloading) {
+      this.reloadTimer -= dt;
+      if (this.reloadTimer <= 0) {
+        this.reloading = false;
+        this.rifleAmmo = this.rifleMagSize;
+      }
+    }
+
+    // Track whether the player is actually exposed outside concrete building cover
+    const insideMainCheck =
+      this.playerPos.x >= 83.0 &&
+      this.playerPos.x <= 105.0 &&
+      this.playerPos.z >= 9.0 &&
+      this.playerPos.z <= 25.0;
+    if (this.phase === 'berm_combat' && !insideMainCheck) {
+      this.losExposedTime += dt;
+    } else {
+      this.losExposedTime = 0;
+    }
+
+    // Keyboard look fallback (ArrowLeft/ArrowRight)
+    if (this.keys.has('ArrowLeft')) this.playerYaw += dt * 1.9;
+    if (this.keys.has('ArrowRight')) this.playerYaw -= dt * 1.9;
+
+    // Movement basis for camera.rotation.order = 'YXZ'
+    const fwdX = -Math.sin(this.playerYaw);
+    const fwdZ = -Math.cos(this.playerYaw);
+    const rightX = Math.cos(this.playerYaw);
+    const rightZ = -Math.sin(this.playerYaw);
+
+    let moveF = 0;
+    let moveR = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveF += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveF -= 1;
+    if (this.keys.has('KeyD')) moveR += 1;
+    if (this.keys.has('KeyA')) moveR -= 1;
+
+    const moving = moveF !== 0 || moveR !== 0;
+    const sprinting =
+      moving &&
+      !this.crouching &&
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) &&
+      !this.adsHeld;
+    this.playerMoving = moving;
+    this.playerSprinting = sprinting;
+    const moveSpeed = this.crouching ? 4.0 : sprinting ? 9.2 : 6.2;
+
+    if (moving) {
+      const len = Math.hypot(moveF, moveR);
+      const nx = (fwdX * (moveF / len) + rightX * (moveR / len)) * moveSpeed * dt;
+      const nz = (fwdZ * (moveF / len) + rightZ * (moveR / len)) * moveSpeed * dt;
+      const [rx, rz] = this.resolveWallCollisions(this.playerPos.x + nx, this.playerPos.z + nz, 0.32);
+      this.playerPos.x = THREE.MathUtils.clamp(rx, 60.5, 114.0);
+      this.playerPos.z = THREE.MathUtils.clamp(rz, 4.0, 40.0);
+
+      if (this.playerGrounded) {
+        this.walkBob += dt * (this.crouching ? 6.2 : sprinting ? 11.5 : 8.5);
+        this.stepTimer -= dt;
+        if (this.stepTimer <= 0) {
+          this.stepTimer = this.crouching ? 0.58 : sprinting ? 0.31 : 0.44;
+          const inside =
+            this.playerPos.x >= 83.0 &&
+            this.playerPos.x <= 105.0 &&
+            this.playerPos.z >= 9.0 &&
+            this.playerPos.z <= 25.0;
+          this.sound.playFootstep(!inside);
+        }
+      }
+    } else {
+      this.stepTimer = 0.08;
+    }
+
+    const insideMain =
+      this.playerPos.x >= 83.0 &&
+      this.playerPos.x <= 105.0 &&
+      this.playerPos.z >= 9.0 &&
+      this.playerPos.z <= 25.0;
+    const floorY = insideMain ? 2.49 : this.sampleMapHeight(this.playerPos.x, this.playerPos.z);
+
+    // Jump gravity & landing physics
+    if (!this.playerGrounded || this.playerVelY > 0) {
+      this.playerVelY -= 20.5 * dt;
+      this.playerJumpY += this.playerVelY * dt;
+      const maxJumpInside = 1.25;
+      if (insideMain && this.playerJumpY > maxJumpInside) {
+        this.playerJumpY = maxJumpInside;
+        this.playerVelY = Math.min(0, this.playerVelY);
+      }
+      if (this.playerJumpY <= 0) {
+        this.playerJumpY = 0;
+        this.playerVelY = 0;
+        this.playerGrounded = true;
+      }
+    }
+
+    // Smooth crouch / stand eye height
+    const targetEyeOffset = this.crouching ? 1.02 : 1.66;
+    this.eyeOffset = THREE.MathUtils.damp(this.eyeOffset, targetEyeOffset, 12, dt);
+    const targetEyeY = floorY + this.eyeOffset + this.playerJumpY;
+    this.playerPos.y = THREE.MathUtils.damp(this.playerPos.y, targetEyeY, 18, dt);
+
+    // ADS state
+    const isAds = this.hasGear && !this.reloading && (this.adsHeld || this.adsToggle);
+
+    // Context-sensitive ADS cover lean (left / right) or top-peek when behind solid cover
+    let targetLean = 0;
+    let targetLeanRoll = 0;
+    let targetPeekUp = 0;
+    if (isAds && this.playerGrounded) {
+      const frontDist = this.raycastSolidWalls(
+        this.playerPos.x,
+        this.playerPos.y,
+        this.playerPos.z,
+        fwdX,
+        0,
+        fwdZ,
+        1.55
+      );
+      if (frontDist < 1.55) {
+        const leftSpace = this.raycastSolidWalls(
+          this.playerPos.x,
+          this.playerPos.y,
+          this.playerPos.z,
+          -rightX,
+          0,
+          -rightZ,
+          0.9
+        );
+        const rightSpace = this.raycastSolidWalls(
+          this.playerPos.x,
+          this.playerPos.y,
+          this.playerPos.z,
+          rightX,
+          0,
+          rightZ,
+          0.9
+        );
+        const leftClear =
+          leftSpace > 0.72
+            ? this.raycastSolidWalls(
+                this.playerPos.x - rightX * 0.65,
+                this.playerPos.y,
+                this.playerPos.z - rightZ * 0.65,
+                fwdX,
+                0,
+                fwdZ,
+                3.2
+              )
+            : 0;
+        const rightClear =
+          rightSpace > 0.72
+            ? this.raycastSolidWalls(
+                this.playerPos.x + rightX * 0.65,
+                this.playerPos.y,
+                this.playerPos.z + rightZ * 0.65,
+                fwdX,
+                0,
+                fwdZ,
+                3.2
+              )
+            : 0;
+        const topEyeY = floorY + 1.72;
+        const topClear =
+          this.crouching || this.eyeOffset < 1.4
+            ? this.raycastSolidWalls(
+                this.playerPos.x,
+                topEyeY,
+                this.playerPos.z,
+                fwdX,
+                0,
+                fwdZ,
+                3.2
+              )
+            : 0;
+
+        if (leftClear >= 3.0 && leftClear >= rightClear) {
+          targetLean = -0.62;
+          targetLeanRoll = 0.13;
+        } else if (rightClear >= 3.0) {
+          targetLean = 0.62;
+          targetLeanRoll = -0.13;
+        } else if (topClear >= 3.0) {
+          targetPeekUp = Math.max(0, topEyeY - this.playerPos.y);
+        } else if (leftClear > rightClear && leftClear > 1.6) {
+          targetLean = -0.58;
+          targetLeanRoll = 0.12;
+        } else if (rightClear > 1.6) {
+          targetLean = 0.58;
+          targetLeanRoll = -0.12;
+        }
+      }
+    }
+
+    this.leanOffset = THREE.MathUtils.damp(this.leanOffset, targetLean, 13, dt);
+    this.leanRoll = THREE.MathUtils.damp(this.leanRoll, targetLeanRoll, 13, dt);
+    this.peekUpOffset = THREE.MathUtils.damp(this.peekUpOffset, targetPeekUp, 13, dt);
+
+    const bobY =
+      moving && this.playerGrounded
+        ? Math.sin(this.walkBob) * (this.crouching ? 0.015 : 0.025)
+        : Math.sin(this.totalTime * 1.6) * 0.008;
+    this.camera.position.set(
+      this.playerPos.x + rightX * this.leanOffset + shakeX * 0.08,
+      this.playerPos.y + this.peekUpOffset + bobY + shakeY * 0.08,
+      this.playerPos.z + rightZ * this.leanOffset
+    );
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, this.leanRoll);
+
+    // Desk gear interaction prompt
+    if (!this.hasGear && this.playerPos.distanceTo(this.radioDeskPos) < 3.6) {
+      this.interactPrompt = 'Pick up VR Headset & Rifle';
+    } else {
+      this.interactPrompt = '';
+    }
+
+    // ADS blend & FOV zoom
+    this.adsBlend = THREE.MathUtils.damp(this.adsBlend, isAds ? 1 : 0, 14, dt);
+    const targetFov = THREE.MathUtils.lerp(66, 44, this.adsBlend);
+    this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 14, dt);
+    this.camera.updateProjectionMatrix();
+
+    // Update rifle viewmodel position, bob, reload dip, recoil, and muzzle flash
+    if (this.rifleVm) {
+      const bobX = moving ? Math.cos(this.walkBob * 0.5) * 0.008 * (1 - this.adsBlend * 0.7) : 0;
+      const bobRy = moving ? Math.sin(this.walkBob) * 0.01 * (1 - this.adsBlend * 0.7) : 0;
+      const reloadDip = this.reloading ? -0.14 : 0;
+      const rx = THREE.MathUtils.lerp(0.21, 0, this.adsBlend) + bobX;
+      const ry = THREE.MathUtils.lerp(-0.19, -0.112, this.adsBlend) + bobRy + reloadDip;
+      const rz = THREE.MathUtils.lerp(-0.34, -0.22, this.adsBlend) + this.rifleRecoil * 0.055;
+      this.rifleVm.group.position.set(rx, ry, rz);
+      this.rifleVm.group.rotation.set(
+        this.rifleRecoil * 0.08 + (this.reloading ? -0.45 : 0),
+        0,
+        this.reloading ? 0.35 : 0
+      );
+
+      if (this.rifleFlashTimer > 0) {
+        this.rifleFlashTimer -= dt;
+        this.rifleVm.muzzleFlash.visible = true;
+        this.rifleVm.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+        if (this.rifleLight) this.rifleLight.intensity = 9.0;
+      } else {
+        this.rifleVm.muzzleFlash.visible = false;
+        if (this.rifleLight) this.rifleLight.intensity = 0;
+      }
     }
   }
 
   private updateLockOn() {
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-    const hits = this.raycaster.intersectObject(this.terrainMesh, false);
-    if (hits.length > 0) {
-      this.aimWorldPoint.copy(hits[0].point);
+    const origin = this.raycaster.ray.origin;
+    const dir = this.raycaster.ray.direction;
+
+    if (this.usingCustomMap && this.heightGrid) {
+      // Fast O(1) heightfield ray-march + binary refinement (avoids 262k-triangle CPU raycasts)
+      let prevT = 0;
+      let hitFound = false;
+      let t = 8;
+      for (let i = 0; i < 48; i++) {
+        const rx = origin.x + dir.x * t;
+        const ry = origin.y + dir.y * t;
+        const rz = origin.z + dir.z * t;
+        const gy = this.sampleMapHeight(rx, rz);
+        if (ry <= gy) {
+          let lo = prevT;
+          let hi = t;
+          for (let r = 0; r < 5; r++) {
+            const mid = (lo + hi) * 0.5;
+            const mx = origin.x + dir.x * mid;
+            const my = origin.y + dir.y * mid;
+            const mz = origin.z + dir.z * mid;
+            if (my <= this.sampleMapHeight(mx, mz)) hi = mid;
+            else lo = mid;
+          }
+          const finalT = (lo + hi) * 0.5;
+          const fx = origin.x + dir.x * finalT;
+          const fz = origin.z + dir.z * finalT;
+          this.aimWorldPoint.set(fx, this.sampleMapHeight(fx, fz), fz);
+          hitFound = true;
+          break;
+        }
+        prevT = t;
+        t += 4.5 + i * 0.12;
+        if (t > 320) break;
+      }
+      if (!hitFound && dir.y < -0.02) {
+        const planeT = THREE.MathUtils.clamp((2 - origin.y) / dir.y, 10, 260);
+        this.aimWorldPoint.copy(origin).addScaledVector(dir, planeT);
+      }
+    } else if (this.groundMeshes.length > 0) {
+      const hits = this.raycaster.intersectObjects(this.groundMeshes, false);
+      if (hits.length > 0) {
+        this.aimWorldPoint.copy(hits[0].point);
+      }
     }
 
-    // Screen-space magnetic lock check against active technicals
     let bestId: number | null = null;
-    let bestDist = 0.085; // ~8.5% screen radius generous lock
+    let bestDist = 0.085;
     for (let i = 0; i < this.technicals.length; i++) {
       const t = this.technicals[i];
       if (t.destroyed) continue;
@@ -1804,9 +3715,60 @@ export class SandAndSignalEngine {
       });
     }
 
-    const groundBelow = groundHeightAt(this.dronePos.x, this.dronePos.z);
-    const agl = Math.max(0, Math.round(this.dronePos.y - groundBelow));
-    const speedKts = Math.round(this.droneVel.length() * 1.94);
+    const srcPos = this.activeMissile ? this.activeMissile.pos : this.dronePos;
+    const groundBelow = this.sampleMapHeight(srcPos.x, srcPos.z);
+    const agl = Math.max(0, Math.round(srcPos.y - groundBelow));
+    const speedKts = this.activeMissile
+      ? Math.round(this.missileSpeed * 1.94)
+      : Math.round(this.droneVel.length() * 1.94);
+
+    const enemiesAlive = this.soldiers.filter((s) => s.onBerm && !s.dead).length;
+    let objectiveText = '';
+    const waypoint: WaypointProjection = {
+      visible: false,
+      x: 0.5,
+      y: 0.5,
+      distance: 0,
+      label: '',
+    };
+
+    if (this.phase === 'command_room' || this.phase === 'berm_combat') {
+      let targetPt: THREE.Vector3 | null = null;
+      let label = '';
+      if (!this.hasGear) {
+        objectiveText = 'Pick up VR headset and rifle';
+        targetPt = this.radioDeskPos;
+        label = 'GEAR';
+      } else {
+        objectiveText = 'Clear hostile infantry on the Berm';
+        if (this.playerPos.x >= 99.5) {
+          targetPt = this.radioDoorPos;
+          label = 'EXIT';
+        } else if (this.playerPos.z < 24.5 && this.playerPos.x >= 83.0) {
+          targetPt = this.mainDoorPos;
+          label = 'OUT';
+        } else if (this.playerPos.x > 69.0) {
+          targetPt = this.bermRallyPos;
+          label = 'BERM';
+        }
+      }
+
+      if (targetPt) {
+        _proj.copy(targetPt).add(_v3.set(0, 0.45, 0)).project(this.camera);
+        const inFront = _proj.z >= -1 && _proj.z <= 1;
+        waypoint.visible = true;
+        waypoint.distance = Math.max(1, Math.round(this.playerPos.distanceTo(targetPt)));
+        waypoint.label = label;
+        if (inFront) {
+          waypoint.x = THREE.MathUtils.clamp((_proj.x + 1) * 0.5, 0.08, 0.92);
+          waypoint.y = THREE.MathUtils.clamp((1 - _proj.y) * 0.5, 0.14, 0.86);
+        } else {
+          // Keep off-screen marker anchored toward the side facing the objective
+          waypoint.x = _proj.x > 0 ? 0.08 : 0.92;
+          waypoint.y = 0.5;
+        }
+      }
+    }
 
     this.onHudUpdate({
       phase: this.phase,
@@ -1817,7 +3779,7 @@ export class SandAndSignalEngine {
       closestDistance: closest === 999 ? 0 : closest,
       altitude: agl,
       speed: speedKts,
-      heading: Math.round((180 - THREE.MathUtils.radToDeg(this.droneYaw) + 360) % 360),
+      heading: Math.round((270 + THREE.MathUtils.radToDeg(this.droneYaw) + 360) % 360),
       droneLat: 26.4182 - this.dronePos.z * 0.00011,
       droneLon: -13.1945 + this.dronePos.x * 0.00012,
       batteryVolts: Number(this.batteryVolts.toFixed(1)),
@@ -1841,6 +3803,32 @@ export class SandAndSignalEngine {
         lockedTargetId: this.lockedTargetId,
       },
       elapsed: this.totalTime,
+      mapLoaded: this.mapLoaded,
+      mapError: this.mapError,
+      hasGear: this.hasGear,
+      interactPrompt: this.interactPrompt,
+      rifleAmmo: this.rifleAmmo,
+      rifleMagSize: this.rifleMagSize,
+      reloading: this.reloading,
+      ads: this.adsHeld || this.adsToggle,
+      pointerLocked: this.pointerLocked,
+      enemiesAlive,
+      enemiesTotal: this.enemiesTotal,
+      headshots: this.headshots,
+      hitMarker: this.hitMarker,
+      droneRearmSec: Math.ceil(this.droneRearmSec),
+      objectiveText,
+      waypoint,
+      playerHp: this.playerHp,
+      playerMaxHp: this.playerMaxHp,
+      damageFlash: this.damageFlash,
+      lastHitWeapon: this.lastHitWeapon,
+      enemyWeaponName: 'KA',
+      missileActive: this.activeMissile !== null,
+      missileBoosting: this.missileBoosting,
+      missileImpactHold: this.impactHoldTimer > 0,
+      missileTti: Number(this.missileTti.toFixed(1)),
+      missileStaticBurst: this.missileStaticBurst,
     });
   }
 
@@ -1850,12 +3838,30 @@ export class SandAndSignalEngine {
     clearTimeout(this.frameId);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    this.renderer.domElement.removeEventListener('contextmenu', this.onContextMenu);
     this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
     this.renderer.domElement.removeEventListener('wheel', this.onWheel);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     window.removeEventListener('resize', this.onResize);
+
+    if (this.customMapRoot) {
+      this.customMapRoot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
+    }
+    this.extraTextures.forEach((t) => t.dispose());
+    this.extraTextures = [];
+
     this.sound.dispose();
     this.textures.dispose();
     this.composer?.dispose();
