@@ -23,6 +23,13 @@ import {
   SoldierRig,
   TechnicalRig,
 } from './models';
+import {
+  BANK_BOUNDS,
+  BANK_COLLIDERS,
+  BANK_FLOOR_SLABS,
+  BANK_SPAWN,
+  BANK_STAIRS,
+} from './bankLayout';
 import { FES_BOUNDS, FES_BUILDING_POLYS, FES_SPAWN } from './fesBuildings';
 import { groundHeightAt, groundNormalAt } from './terrain';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
@@ -221,7 +228,9 @@ const _normalArr: [number, number, number] = [0, 1, 0];
 const MAX_PARTICLES = 180;
 const INITIAL_AMMO = 3;
 const MAP_GLB_URL = '/src/assets/map.glb';
+const DESERT_MAP_GLB_URL = '/src/assets/desert_map.glb';
 const FES_GLB_URL = new URL('../assets/downtown_fes.glb', import.meta.url).href;
+const BANK_GLB_URL = new URL('../assets/moorish_bank.glb', import.meta.url).href;
 
 // World bounds for the custom map.glb (Berm runs North–South at X ≈ 281.7..308.1, Outpost East +X, Desert West -X)
 const MAP_MIN_DRONE_X = 120;
@@ -287,6 +296,27 @@ export class SandAndSignalEngine {
   // Fallback procedural outpost (only mounted if map.glb fails to load)
   private fallbackTerrain: THREE.Mesh | null = null;
   private fallbackOutpost: OutpostRig | null = null;
+
+  // Explore Prologue — desert_map.glb preview (kept separate from map.glb for now)
+  private desertMapRoot: THREE.Group | null = null;
+  private desertLoaded = false;
+  private desertLoading = false;
+  private desertError: string | null = null;
+  private desertWallBoxes: WallBox[] = [];
+  private desertHeightGrid: Float32Array | null = null;
+  private desertDeckBoxes: THREE.Box3[] = [];
+  private readonly desertGridRes = 256;
+  private readonly desertGridMin = -400;
+  private readonly desertGridMax = 400;
+  private ghostMode = false;
+
+  // Explore Bank — moorish_bank.glb multi-floor greybox (B2 / B1 / GF / F1 / Roof)
+  private bankMapRoot: THREE.Group | null = null;
+  private bankLightsGroup: THREE.Group | null = null;
+  private bankLoaded = false;
+  private bankLoading = false;
+  private bankError: string | null = null;
+  private bankFloorLabel = 'GF · LOBBY & TELLERS';
 
   // Act 1 — Downtown Fes (Ville Nouvelle) exploration map
   private fesMapRoot: THREE.Group | null = null;
@@ -759,6 +789,18 @@ export class SandAndSignalEngine {
         envMapIntensity: 0.42,
       });
     }
+    if (lower.includes('sand and stone')) {
+      return new THREE.MeshStandardMaterial({
+        map: texPool.sandAlbedo,
+        bumpMap: texPool.sandBump,
+        bumpScale: 0.52,
+        roughnessMap: texPool.sandRough,
+        color: 0x968773,
+        roughness: 0.96,
+        metalness: 0.02,
+        envMapIntensity: 0.42,
+      });
+    }
     return new THREE.MeshStandardMaterial({
       map: texPool.sandAlbedo,
       bumpMap: texPool.sandBump,
@@ -917,7 +959,11 @@ export class SandAndSignalEngine {
         this.buildBuildingColliders(root);
         this.spawnConvoy();
 
-        if (this.phase === 'act1_fes') {
+        if (
+          this.phase === 'act1_fes' ||
+          this.phase === 'explore_prologue' ||
+          this.phase === 'explore_bank'
+        ) {
           this.setPrologueSceneVisible(false);
         }
 
@@ -936,7 +982,11 @@ export class SandAndSignalEngine {
         this.mapError = 'Using fallback terrain';
         this.buildFallbackScene();
         this.spawnConvoy();
-        if (this.phase === 'act1_fes') {
+        if (
+          this.phase === 'act1_fes' ||
+          this.phase === 'explore_prologue' ||
+          this.phase === 'explore_bank'
+        ) {
           this.setPrologueSceneVisible(false);
         }
         this.mapLoaded = true;
@@ -1517,9 +1567,814 @@ export class SandAndSignalEngine {
   skipToDrone() {
     if (!this.mapLoaded) return;
     this.sound.unlock();
-    this.setPrologueSceneVisible(true);
+    if (this.desertMapRoot) this.desertMapRoot.visible = false;
+    if (this.bankMapRoot) this.bankMapRoot.visible = false;
+    if (this.bankLightsGroup) this.bankLightsGroup.visible = false;
     if (this.fesMapRoot) this.fesMapRoot.visible = false;
+    this.ghostMode = false;
+    this.setPrologueSceneVisible(true);
     this.beginDronePlay();
+  }
+
+  explorePrologue() {
+    this.sound.unlock();
+    this.clearDynamicActors();
+    this.thermal = false;
+    this.hasGear = false;
+    this.reloading = false;
+    this.adsHeld = false;
+    this.adsToggle = false;
+    this.adsBlend = 0;
+    this.interactPrompt = '';
+    this.crouching = false;
+    this.eyeOffset = 1.66;
+    this.playerJumpY = 0;
+    this.playerVelY = 0;
+    this.playerGrounded = true;
+    this.leanOffset = 0;
+    this.leanRoll = 0;
+    this.peekUpOffset = 0;
+    this.damageFlash = 0;
+    this.flashExposure = 0;
+    this.walkBob = 0;
+    this.stepTimer = 0.08;
+    this.ghostMode = false;
+    this.onMotorcycle = false;
+    this.nearMotorcycle = false;
+    this.bikeSpeed = 0;
+    if (this.bike) this.bike.group.visible = false;
+    if (this.bankMapRoot) this.bankMapRoot.visible = false;
+    if (this.bankLightsGroup) this.bankLightsGroup.visible = false;
+    if (this.fesMapRoot) this.fesMapRoot.visible = false;
+    if (this.rifleVm) this.rifleVm.group.visible = false;
+    if (this.rifleLight) this.rifleLight.intensity = 0;
+    if (this.deskProps) this.deskProps.group.visible = false;
+    this.drone.group.visible = false;
+
+    this.setPrologueSceneVisible(false);
+
+    // Match the prologue overcast dusk lighting for evaluating desert_map.glb
+    this.renderer.toneMappingExposure = 0.85;
+    this.skyMat.uniforms.uThermal.value = 0;
+    this.skyMat.uniforms.uTop.value.setHex(0x3a4652);
+    this.skyMat.uniforms.uMid.value.setHex(0x6d706e);
+    this.skyMat.uniforms.uHorizon.value.setHex(0x9f998e);
+    this.skyMat.uniforms.uSunColor.value.setHex(0xeae2d6);
+    this.fog.color.setHex(0x8e8980);
+    this.fog.density = 0.0022;
+    this.scene.background = new THREE.Color(0x8e8980);
+    this.hemiLight.intensity = 0.58;
+    this.sunLight.intensity = 1.65;
+    this.sunLight.color.setHex(0xe6ddd0);
+    this.sunLight.position.set(135, 82, 110);
+    this.sunLight.target.position.set(270, 4, 18);
+    this.rimLight.intensity = 0.30;
+    if (this.bloomPass) {
+      this.bloomPass.strength = 0.14;
+      this.bloomPass.threshold = 1.15;
+    }
+
+    // Spawn inside the main building center bay facing South out the main entrance
+    this.playerPos.set(331.5, MAIN_FLOOR_Y + 1.66, 18.0);
+    this.playerYaw = Math.PI;
+    this.playerPitch = -0.04;
+    this.camera.position.copy(this.playerPos);
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
+    this.camera.fov = 66;
+    this.camera.updateProjectionMatrix();
+
+    this.setSubtitle('', '', 0);
+    this.setPhase('explore_prologue');
+
+    if (this.desertLoaded && this.desertMapRoot) {
+      this.desertMapRoot.visible = true;
+      this.requestPointerLock();
+    } else if (!this.desertLoading) {
+      this.loadDesertMap();
+    }
+  }
+
+  toggleGhostMode() {
+    if (this.phase !== 'explore_prologue' && this.phase !== 'explore_bank') return;
+    this.ghostMode = !this.ghostMode;
+    this.crouching = false;
+    if (!this.ghostMode) {
+      if (this.phase === 'explore_bank') {
+        const feetY = this.playerPos.y - this.eyeOffset;
+        const floorY = this.sampleBankFloor(this.playerPos.x, this.playerPos.z, feetY);
+        const targetEyeY = floorY + this.eyeOffset;
+        if (this.playerPos.y <= targetEyeY) {
+          this.playerPos.y = targetEyeY;
+          this.playerVelY = 0;
+          this.playerGrounded = true;
+        } else {
+          this.playerVelY = 0;
+          this.playerGrounded = false;
+        }
+      } else {
+        // Transition cleanly back to gravity/walking from current altitude
+        const floorY = this.sampleDesertFloor(this.playerPos.x, this.playerPos.z);
+        const targetEyeY = floorY + this.eyeOffset;
+        if (this.playerPos.y <= targetEyeY) {
+          this.playerPos.y = targetEyeY;
+          this.playerJumpY = 0;
+          this.playerVelY = 0;
+          this.playerGrounded = true;
+        } else {
+          this.playerJumpY = this.playerPos.y - targetEyeY;
+          this.playerVelY = 0;
+          this.playerGrounded = false;
+        }
+      }
+    }
+    this.emitHud();
+  }
+
+  exploreBank() {
+    this.sound.unlock();
+    this.clearDynamicActors();
+    this.thermal = false;
+    this.hasGear = false;
+    this.reloading = false;
+    this.adsHeld = false;
+    this.adsToggle = false;
+    this.adsBlend = 0;
+    this.interactPrompt = '';
+    this.crouching = false;
+    this.eyeOffset = 1.66;
+    this.playerJumpY = 0;
+    this.playerVelY = 0;
+    this.playerGrounded = true;
+    this.leanOffset = 0;
+    this.leanRoll = 0;
+    this.peekUpOffset = 0;
+    this.damageFlash = 0;
+    this.flashExposure = 0;
+    this.walkBob = 0;
+    this.stepTimer = 0.08;
+    this.ghostMode = false;
+    this.onMotorcycle = false;
+    this.nearMotorcycle = false;
+    this.bikeSpeed = 0;
+    if (this.bike) this.bike.group.visible = false;
+    if (this.desertMapRoot) this.desertMapRoot.visible = false;
+    if (this.fesMapRoot) this.fesMapRoot.visible = false;
+    if (this.rifleVm) this.rifleVm.group.visible = false;
+    if (this.rifleLight) this.rifleLight.intensity = 0;
+    if (this.deskProps) this.deskProps.group.visible = false;
+    this.drone.group.visible = false;
+
+    this.setPrologueSceneVisible(false);
+
+    // Balanced overcast afternoon daylight matching the gritty aesthetic without washing out interiors
+    this.renderer.toneMappingExposure = 0.84;
+    this.skyMat.uniforms.uThermal.value = 0;
+    this.skyMat.uniforms.uTop.value.setHex(0x2f3b47);
+    this.skyMat.uniforms.uMid.value.setHex(0x5a6268);
+    this.skyMat.uniforms.uHorizon.value.setHex(0x8a8984);
+    this.skyMat.uniforms.uSunColor.value.setHex(0xe5ddd1);
+    this.fog.color.setHex(0x7c7b76);
+    this.fog.density = 0.0035;
+    this.scene.background = new THREE.Color(0x7c7b76);
+    this.hemiLight.intensity = 0.56;
+    this.sunLight.intensity = 1.55;
+    this.sunLight.color.setHex(0xe8dfd2);
+    this.sunLight.position.set(-45, 70, 55);
+    this.sunLight.target.position.set(0, 0, 0);
+    this.rimLight.intensity = 0.26;
+    if (this.bloomPass) {
+      this.bloomPass.strength = 0.08;
+      this.bloomPass.threshold = 1.15;
+    }
+
+    this.playerPos.set(BANK_SPAWN[0], BANK_SPAWN[1] + 1.66, BANK_SPAWN[2]);
+    this.playerYaw = 0; // Facing North (-Z) straight into front entrance
+    this.playerPitch = 0.0;
+    this.bankFloorLabel = 'GF · LOBBY & TELLERS';
+    this.camera.position.copy(this.playerPos);
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
+    this.camera.fov = 68;
+    this.camera.updateProjectionMatrix();
+
+    this.setSubtitle('', '', 0);
+    this.setPhase('explore_bank');
+
+    if (this.bankLoaded && this.bankMapRoot) {
+      this.bankMapRoot.visible = true;
+      if (this.bankLightsGroup) this.bankLightsGroup.visible = true;
+      this.requestPointerLock();
+    } else if (!this.bankLoading) {
+      this.loadBankMap();
+    }
+  }
+
+  private loadBankMap() {
+    this.bankLoading = true;
+    this.bankError = null;
+    this.emitHud();
+
+    const loader = new GLTFLoader();
+    loader.load(
+      BANK_GLB_URL,
+      (gltf) => {
+        if (this.disposed) return;
+        const root = gltf.scene;
+
+        root.traverse((obj) => {
+          if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
+          const mesh = obj as THREE.Mesh;
+          const name = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
+          const isGlass = /glass/i.test(name);
+          const isStreet = /street|sidewalk/i.test(name);
+
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const mat of mats) {
+            if (mat instanceof THREE.MeshStandardMaterial) {
+              mat.envMapIntensity = isGlass ? 0.45 : 0.25;
+              mat.needsUpdate = true;
+            }
+          }
+
+          mesh.receiveShadow = !this.isSoftwareGl && !isGlass;
+          mesh.castShadow = !this.isSoftwareGl && !isGlass && !isStreet;
+        });
+
+        this.bankMapRoot = root;
+        this.bankMapRoot.visible = this.phase === 'explore_bank';
+        this.scene.add(root);
+
+        // Interior practical fill lights so B2, B1, GF, and F1 read clearly without harsh glare
+        const lights = new THREE.Group();
+        const addFill = (
+          x: number,
+          y: number,
+          z: number,
+          color: number,
+          intensity: number,
+          distance: number
+        ) => {
+          const p = new THREE.PointLight(color, intensity, distance, 1.55);
+          p.position.set(x, y, z);
+          lights.add(p);
+        };
+        // B2 — Main Vault & Staging Hall
+        addFill(0, -4.8, -6.5, 0xe8d5b5, 22, 24);
+        addFill(0, -4.8, 8.2, 0xcbd8e6, 20, 26);
+        addFill(-15.4, -5.0, -6.5, 0xd8dfe8, 14, 18);
+        addFill(13.2, -5.0, -1.0, 0xbcd4e6, 12, 16);
+        // B1 — Small Vault, Server Room, Corridor, Safe Offices
+        addFill(-7.5, -1.1, -7.5, 0xe6dcc8, 18, 18);
+        addFill(5.8, -1.1, -7.5, 0xbde3f2, 22, 20);
+        addFill(0, -1.1, 0.7, 0xd8dde3, 18, 26);
+        addFill(0.75, -1.1, 8.2, 0xe8dec9, 16, 22);
+        addFill(-15.0, -1.1, 7.5, 0xe8c7b8, 12, 16);
+        addFill(15.5, -1.0, -6.0, 0xd8dde3, 14, 16);
+        // GF — Lobby, Tellers, Security Room, West Offices
+        addFill(0, 3.2, 2.0, 0xf0ebe1, 20, 30);
+        addFill(13.6, 3.1, 1.5, 0xb6d6ea, 16, 16);
+        addFill(-14.0, 3.1, 4.8, 0xeae3d5, 14, 20);
+        // F1 — Overlook Mezzanine & Windowed Offices
+        addFill(0, 7.0, -7.2, 0xf0ebe1, 16, 24);
+        addFill(-14.0, 7.0, -1.0, 0xeae3d5, 14, 22);
+        addFill(14.0, 7.0, 7.2, 0xeee4cf, 14, 20);
+
+        this.bankLightsGroup = lights;
+        this.bankLightsGroup.visible = this.phase === 'explore_bank';
+        this.scene.add(lights);
+
+        if (!this.isSoftwareGl) {
+          this.renderer.compile(this.scene, this.camera);
+        }
+
+        this.bankLoaded = true;
+        this.bankLoading = false;
+        this.bankError = null;
+        this.emitHud();
+        if (this.phase === 'explore_bank') {
+          this.requestPointerLock();
+        }
+      },
+      undefined,
+      (err) => {
+        if (this.disposed) return;
+        console.error('Failed to load moorish_bank.glb:', err);
+        this.bankLoading = false;
+        this.bankError = 'Unable to load moorish_bank.glb.';
+        this.emitHud();
+      }
+    );
+  }
+
+  private sampleBankFloor(x: number, z: number, feetY: number): number {
+    let bestY = -0.18; // Street fallback outside building
+    let found = false;
+
+    for (let i = 0; i < BANK_STAIRS.length; i++) {
+      const s = BANK_STAIRS[i];
+      if (x >= s.minX && x <= s.maxX && z >= s.minZ - 0.1 && z <= s.maxZ + 0.1) {
+        const span = s.zEnd - s.zStart;
+        const t = Math.abs(span) > 1e-4 ? THREE.MathUtils.clamp((z - s.zStart) / span, 0, 1) : 0;
+        const sy = s.yStart + t * (s.yEnd - s.yStart);
+        if (sy <= feetY + 1.08 && (!found || sy > bestY)) {
+          bestY = sy;
+          found = true;
+        }
+      }
+    }
+
+    for (let i = 0; i < BANK_FLOOR_SLABS.length; i++) {
+      const f = BANK_FLOOR_SLABS[i];
+      if (x >= f.minX - 0.06 && x <= f.maxX + 0.06 && z >= f.minZ - 0.06 && z <= f.maxZ + 0.06) {
+        if (f.y <= feetY + 0.95 && (!found || f.y > bestY)) {
+          bestY = f.y;
+          found = true;
+        }
+      }
+    }
+
+    return found ? bestY : -0.18;
+  }
+
+  private resolveBankCollisions(
+    x: number,
+    z: number,
+    feetY: number,
+    headY: number,
+    radius: number
+  ): [number, number] {
+    let rx = x;
+    let rz = z;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < BANK_COLLIDERS.length; i++) {
+        const c = BANK_COLLIDERS[i];
+        // Vertical filter keeps each floor's walls/cover isolated cleanly
+        if (feetY >= c.maxY - 0.18 || headY <= c.minY + 0.1) continue;
+        const cx = THREE.MathUtils.clamp(rx, c.minX, c.maxX);
+        const cz = THREE.MathUtils.clamp(rz, c.minZ, c.maxZ);
+        const dx = rx - cx;
+        const dz = rz - cz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq >= radius * radius) continue;
+
+        if (distSq > 1e-8) {
+          const dist = Math.sqrt(distSq);
+          const push = radius - dist;
+          rx += (dx / dist) * push;
+          rz += (dz / dist) * push;
+        } else {
+          // Inside box: push out along nearest face
+          const dMinX = Math.abs(rx - c.minX);
+          const dMaxX = Math.abs(c.maxX - rx);
+          const dMinZ = Math.abs(rz - c.minZ);
+          const dMaxZ = Math.abs(c.maxZ - rz);
+          const m = Math.min(dMinX, dMaxX, dMinZ, dMaxZ);
+          if (m === dMinX) rx = c.minX - radius;
+          else if (m === dMaxX) rx = c.maxX + radius;
+          else if (m === dMinZ) rz = c.minZ - radius;
+          else rz = c.maxZ + radius;
+        }
+      }
+    }
+    return [rx, rz];
+  }
+
+  private updateBankFloorLabel(feetY: number) {
+    if (feetY >= 7.2) this.bankFloorLabel = 'ROOF · SKYLIGHT & HATCH';
+    else if (feetY >= 3.0) this.bankFloorLabel = 'F1 · OFFICES & OVERLOOK';
+    else if (feetY >= -1.2) this.bankFloorLabel = 'GF · LOBBY & TELLERS';
+    else if (feetY >= -5.5) this.bankFloorLabel = 'B1 · SMALL VAULT & SERVERS';
+    else this.bankFloorLabel = 'B2 · MAIN VAULT';
+  }
+
+  private updateExploreBank(dt: number) {
+    if (this.keys.has('ArrowLeft')) this.playerYaw += dt * 1.9;
+    if (this.keys.has('ArrowRight')) this.playerYaw -= dt * 1.9;
+
+    const fwdX = -Math.sin(this.playerYaw);
+    const fwdZ = -Math.cos(this.playerYaw);
+    const rightX = Math.cos(this.playerYaw);
+    const rightZ = -Math.sin(this.playerYaw);
+
+    let moveF = 0;
+    let moveR = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveF += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveF -= 1;
+    if (this.keys.has('KeyD')) moveR += 1;
+    if (this.keys.has('KeyA')) moveR -= 1;
+
+    if (this.ghostMode) {
+      const fast = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      const flySpeed = fast ? 18.0 : 8.5;
+      const cosPitch = Math.cos(this.playerPitch);
+      const sinPitch = Math.sin(this.playerPitch);
+
+      let vx = 0;
+      let vy = 0;
+      let vz = 0;
+      if (moveF !== 0 || moveR !== 0) {
+        const len = Math.hypot(moveF, moveR);
+        const f = moveF / len;
+        const r = moveR / len;
+        vx += (fwdX * cosPitch * f + rightX * r) * flySpeed;
+        vy += sinPitch * f * flySpeed;
+        vz += (fwdZ * cosPitch * f + rightZ * r) * flySpeed;
+      }
+      if (this.keys.has('Space')) vy += flySpeed;
+      if (this.keys.has('KeyC')) vy -= flySpeed;
+
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x + vx * dt, -60, 60);
+      this.playerPos.y = THREE.MathUtils.clamp(this.playerPos.y + vy * dt, -20, 42);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z + vz * dt, -50, 50);
+      this.updateBankFloorLabel(this.playerPos.y - this.eyeOffset);
+      this.camera.position.copy(this.playerPos);
+      this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
+      return;
+    }
+
+    const moving = moveF !== 0 || moveR !== 0;
+    const sprinting =
+      moving &&
+      !this.crouching &&
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const moveSpeed = this.crouching ? 3.2 : sprinting ? 7.6 : 4.8;
+
+    const targetEyeOffset = this.crouching ? 1.02 : 1.66;
+    this.eyeOffset = THREE.MathUtils.damp(this.eyeOffset, targetEyeOffset, 12, dt);
+
+    const feetYBefore = this.playerPos.y - this.eyeOffset;
+    if (moving) {
+      const len = Math.hypot(moveF, moveR);
+      const nx = (fwdX * (moveF / len) + rightX * (moveR / len)) * moveSpeed * dt;
+      const nz = (fwdZ * (moveF / len) + rightZ * (moveR / len)) * moveSpeed * dt;
+      const [rx, rz] = this.resolveBankCollisions(
+        this.playerPos.x + nx,
+        this.playerPos.z + nz,
+        feetYBefore,
+        feetYBefore + this.eyeOffset + 0.12,
+        0.32
+      );
+      this.playerPos.x = THREE.MathUtils.clamp(rx, BANK_BOUNDS.minX, BANK_BOUNDS.maxX);
+      this.playerPos.z = THREE.MathUtils.clamp(rz, BANK_BOUNDS.minZ, BANK_BOUNDS.maxZ);
+
+      if (this.playerGrounded && this.bankLoaded) {
+        this.walkBob += dt * (this.crouching ? 6.0 : sprinting ? 11.0 : 8.2);
+        this.stepTimer -= dt;
+        if (this.stepTimer <= 0) {
+          this.stepTimer = this.crouching ? 0.56 : sprinting ? 0.30 : 0.44;
+          this.sound.playFootstep(false);
+        }
+      }
+    } else {
+      this.stepTimer = 0.08;
+    }
+
+    const floorY = this.sampleBankFloor(this.playerPos.x, this.playerPos.z, feetYBefore);
+    const targetEyeY = floorY + this.eyeOffset;
+
+    if (this.playerGrounded) {
+      if (feetYBefore - floorY > 0.65) {
+        this.playerGrounded = false;
+        this.playerVelY = 0;
+      } else {
+        this.playerPos.y = THREE.MathUtils.damp(this.playerPos.y, targetEyeY, 20, dt);
+      }
+    }
+
+    if (!this.playerGrounded) {
+      this.playerVelY -= 20.5 * dt;
+      this.playerPos.y += this.playerVelY * dt;
+      if (this.playerPos.y <= targetEyeY && this.playerVelY <= 0) {
+        this.playerPos.y = targetEyeY;
+        this.playerVelY = 0;
+        this.playerGrounded = true;
+      }
+    }
+
+    this.updateBankFloorLabel(this.playerPos.y - this.eyeOffset);
+    const bobY =
+      moving && this.bankLoaded && this.playerGrounded
+        ? Math.sin(this.walkBob) * (this.crouching ? 0.012 : 0.02)
+        : Math.sin(this.totalTime * 1.4) * 0.005;
+    this.camera.position.set(this.playerPos.x, this.playerPos.y + bobY, this.playerPos.z);
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
+  }
+
+  private sampleDesertFloor(x: number, z: number): number {
+    if (
+      x >= MAIN_MIN_X &&
+      x <= MAIN_MAX_X &&
+      z >= MAIN_MIN_Z &&
+      z <= MAIN_MAX_Z
+    ) {
+      return MAIN_FLOOR_Y;
+    }
+    const grid = this.desertHeightGrid;
+    if (!grid) return 2.0;
+    const res = this.desertGridRes;
+    const stride = res + 1;
+    const min = this.desertGridMin;
+    const span = this.desertGridMax - min;
+    const fx = THREE.MathUtils.clamp(((x - min) / span) * res, 0, res - 0.001);
+    const fz = THREE.MathUtils.clamp(((z - min) / span) * res, 0, res - 0.001);
+    const x0 = Math.floor(fx);
+    const z0 = Math.floor(fz);
+    const tx = fx - x0;
+    const tz = fz - z0;
+    const i00 = z0 * stride + x0;
+    const h0 = grid[i00] + (grid[i00 + 1] - grid[i00]) * tx;
+    const h1 = grid[i00 + stride] + (grid[i00 + stride + 1] - grid[i00 + stride]) * tx;
+    let h = h0 + (h1 - h0) * tz;
+
+    for (let i = 0; i < this.desertDeckBoxes.length; i++) {
+      const box = this.desertDeckBoxes[i];
+      if (x >= box.min.x && x <= box.max.x && z >= box.min.z && z <= box.max.z) {
+        if (box.max.y > h) h = box.max.y;
+      }
+    }
+    return h;
+  }
+
+  private loadDesertMap() {
+    this.desertLoading = true;
+    this.desertError = null;
+    this.emitHud();
+
+    const loader = new GLTFLoader();
+    loader.load(
+      DESERT_MAP_GLB_URL,
+      (gltf) => {
+        if (this.disposed) return;
+        const root = gltf.scene;
+
+        const texPool = {
+          sandAlbedo: this.cloneTex(this.textures.sandAlbedo, 1, 1),
+          sandBump: this.cloneTex(this.textures.sandBump, 1, 1),
+          sandRough: this.cloneTex(this.textures.sandRough, 1, 1),
+          concreteAlbedo: this.cloneTex(this.textures.concreteAlbedo, 1, 1),
+          concreteRough: this.cloneTex(this.textures.concreteRough, 1, 1),
+          sandbagAlbedo: this.cloneTex(this.textures.sandbagAlbedo, 1, 1),
+          metalDustyAlbedo: this.cloneTex(this.textures.metalDustyAlbedo, 1, 1),
+        };
+        const matCache = new Map<string, THREE.MeshStandardMaterial>();
+        const getMaterial = (orig: THREE.Material | undefined): THREE.MeshStandardMaterial => {
+          const key = orig?.name || 'Sand - warm ochre and golden grains';
+          let cached = matCache.get(key);
+          if (!cached) {
+            cached = this.buildMappedMaterial(key, texPool);
+            matCache.set(key, cached);
+          }
+          return cached;
+        };
+
+        const terrainMeshes: THREE.Mesh[] = [];
+        const deckMeshes: THREE.Mesh[] = [];
+        const wallBoxes: WallBox[] = [];
+        const tmpBox = new THREE.Box3();
+
+        root.traverse((obj) => {
+          if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
+          const mesh = obj as THREE.Mesh;
+          const meshName = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
+          const isTerrainSurface = /terrain|berm|wadi|track/i.test(meshName);
+          const isDeckLike =
+            /bridge deck|ground_building_floor|ground_yard|floor pad|compacted yard apron|compacted-earth pad/i.test(
+              meshName
+            );
+
+          if (!mesh.geometry.attributes.uv) {
+            this.ensurePlanarUvs(mesh, isTerrainSurface ? 22 : 8);
+          }
+          if (Array.isArray(mesh.material)) {
+            mesh.material = mesh.material.map((m) => getMaterial(m));
+          } else {
+            mesh.material = getMaterial(mesh.material);
+          }
+
+          const triCount = mesh.geometry.index
+            ? mesh.geometry.index.count / 3
+            : (mesh.geometry.attributes.position?.count ?? 0) / 3;
+          const isHeavyProp = !isTerrainSurface && triCount > 4000;
+
+          mesh.receiveShadow = !this.isSoftwareGl;
+          mesh.castShadow =
+            !this.isSoftwareGl &&
+            !isHeavyProp &&
+            !/terrain|berm|wadi|track|apron|ground_/i.test(meshName);
+
+          if (isTerrainSurface) terrainMeshes.push(mesh);
+          else if (isDeckLike) deckMeshes.push(mesh);
+        });
+
+        this.desertMapRoot = root;
+        this.desertMapRoot.visible = this.phase === 'explore_prologue';
+        this.scene.add(root);
+        root.updateMatrixWorld(true);
+
+        // Bake full 800m × 800m heightfield for desert_map.glb so walking covers the entire map
+        const res = this.desertGridRes;
+        const stride = res + 1;
+        const min = this.desertGridMin;
+        const max = this.desertGridMax;
+        const span = max - min;
+        const grid = new Float32Array(stride * stride);
+        grid.fill(-1e9);
+        for (const mesh of terrainMeshes) {
+          const pos = mesh.geometry?.attributes?.position;
+          if (!pos) continue;
+          mesh.updateWorldMatrix(true, false);
+          const mw = mesh.matrixWorld;
+          const step = this.isSoftwareGl && pos.count > 100000 ? 2 : 1;
+          for (let i = 0; i < pos.count; i += step) {
+            _v1.fromBufferAttribute(pos, i).applyMatrix4(mw);
+            const ix = Math.round(((_v1.x - min) / span) * res);
+            const iz = Math.round(((_v1.z - min) / span) * res);
+            if (ix >= 0 && ix <= res && iz >= 0 && iz <= res) {
+              const idx = iz * stride + ix;
+              if (_v1.y > grid[idx]) grid[idx] = _v1.y;
+            }
+          }
+        }
+        for (let pass = 0; pass < 4; pass++) {
+          for (let iz = 0; iz <= res; iz++) {
+            for (let ix = 0; ix <= res; ix++) {
+              const idx = iz * stride + ix;
+              if (grid[idx] > -1e8) continue;
+              let sum = 0;
+              let cnt = 0;
+              if (ix > 0 && grid[idx - 1] > -1e8) { sum += grid[idx - 1]; cnt++; }
+              if (ix < res && grid[idx + 1] > -1e8) { sum += grid[idx + 1]; cnt++; }
+              if (iz > 0 && grid[idx - stride] > -1e8) { sum += grid[idx - stride]; cnt++; }
+              if (iz < res && grid[idx + stride] > -1e8) { sum += grid[idx + stride]; cnt++; }
+              if (cnt > 0) grid[idx] = sum / cnt;
+            }
+          }
+        }
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] <= -1e8) grid[i] = 2.0;
+        }
+        this.desertHeightGrid = grid;
+        this.desertDeckBoxes = deckMeshes.map((m) => {
+          m.updateWorldMatrix(true, false);
+          return new THREE.Box3().setFromObject(m);
+        });
+
+        // Extract exact world-space wall/cover/sandbag colliders for desert_map.glb
+        root.traverse((obj) => {
+          if (!('isMesh' in obj && (obj as THREE.Mesh).isMesh)) return;
+          const mesh = obj as THREE.Mesh;
+          const name = `${mesh.parent?.name || ''} ${mesh.name || ''}`;
+          if (/lintel/i.test(name)) return;
+          if (
+            !/wall_ext_|wall_int_|cover_low_perimeter|fighting position \d+ (front|side) sandbag/i.test(
+              name
+            )
+          ) {
+            return;
+          }
+          tmpBox.setFromObject(mesh);
+          if (!tmpBox.isEmpty()) {
+            wallBoxes.push({
+              minX: tmpBox.min.x,
+              maxX: tmpBox.max.x,
+              minY: tmpBox.min.y,
+              maxY: tmpBox.max.y,
+              minZ: tmpBox.min.z,
+              maxZ: tmpBox.max.z,
+            });
+          }
+        });
+        this.desertWallBoxes = wallBoxes;
+
+        if (!this.isSoftwareGl) {
+          this.renderer.compile(this.scene, this.camera);
+        }
+
+        this.desertLoaded = true;
+        this.desertLoading = false;
+        this.desertError = null;
+        this.emitHud();
+        if (this.phase === 'explore_prologue') {
+          this.requestPointerLock();
+        }
+      },
+      undefined,
+      (err) => {
+        if (this.disposed) return;
+        console.error('Failed to load desert_map.glb:', err);
+        this.desertLoading = false;
+        this.desertError = 'Unable to load desert_map.glb.';
+        this.emitHud();
+      }
+    );
+  }
+
+  private updateExplorePrologue(dt: number) {
+    if (this.keys.has('ArrowLeft')) this.playerYaw += dt * 1.9;
+    if (this.keys.has('ArrowRight')) this.playerYaw -= dt * 1.9;
+
+    const fwdX = -Math.sin(this.playerYaw);
+    const fwdZ = -Math.cos(this.playerYaw);
+    const rightX = Math.cos(this.playerYaw);
+    const rightZ = -Math.sin(this.playerYaw);
+
+    let moveF = 0;
+    let moveR = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveF += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveF -= 1;
+    if (this.keys.has('KeyD')) moveR += 1;
+    if (this.keys.has('KeyA')) moveR -= 1;
+
+    if (this.ghostMode) {
+      const fast = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      const flySpeed = fast ? 32.0 : 12.0;
+      const cosPitch = Math.cos(this.playerPitch);
+      const sinPitch = Math.sin(this.playerPitch);
+
+      let vx = 0;
+      let vy = 0;
+      let vz = 0;
+
+      if (moveF !== 0 || moveR !== 0) {
+        const len = Math.hypot(moveF, moveR);
+        const f = moveF / len;
+        const r = moveR / len;
+        vx += (fwdX * cosPitch * f + rightX * r) * flySpeed;
+        vy += sinPitch * f * flySpeed;
+        vz += (fwdZ * cosPitch * f + rightZ * r) * flySpeed;
+      }
+      if (this.keys.has('Space')) vy += flySpeed;
+      if (this.keys.has('KeyC')) vy -= flySpeed;
+
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x + vx * dt, -420, 420);
+      this.playerPos.y = THREE.MathUtils.clamp(this.playerPos.y + vy * dt, -20, 260);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z + vz * dt, -420, 420);
+      this.camera.position.copy(this.playerPos);
+      this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
+      return;
+    }
+
+    const moving = moveF !== 0 || moveR !== 0;
+    const sprinting =
+      moving &&
+      !this.crouching &&
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const moveSpeed = this.crouching ? 4.0 : sprinting ? 10.5 : 6.2;
+
+    if (moving) {
+      const len = Math.hypot(moveF, moveR);
+      const nx = (fwdX * (moveF / len) + rightX * (moveR / len)) * moveSpeed * dt;
+      const nz = (fwdZ * (moveF / len) + rightZ * (moveR / len)) * moveSpeed * dt;
+      const feetY = this.playerPos.y - this.eyeOffset;
+      const [rx, rz] = this.resolveWallCollisions(
+        this.playerPos.x + nx,
+        this.playerPos.z + nz,
+        0.32,
+        this.desertWallBoxes,
+        feetY
+      );
+      this.playerPos.x = THREE.MathUtils.clamp(rx, -390, 390);
+      this.playerPos.z = THREE.MathUtils.clamp(rz, -390, 390);
+
+      if (this.playerGrounded && this.desertLoaded) {
+        this.walkBob += dt * (this.crouching ? 6.2 : sprinting ? 11.5 : 8.5);
+        this.stepTimer -= dt;
+        if (this.stepTimer <= 0) {
+          this.stepTimer = this.crouching ? 0.58 : sprinting ? 0.31 : 0.44;
+          const inside =
+            this.playerPos.x >= MAIN_MIN_X &&
+            this.playerPos.x <= MAIN_MAX_X &&
+            this.playerPos.z >= MAIN_MIN_Z &&
+            this.playerPos.z <= MAIN_MAX_Z;
+          this.sound.playFootstep(!inside);
+        }
+      }
+    } else {
+      this.stepTimer = 0.08;
+    }
+
+    const floorY = this.sampleDesertFloor(this.playerPos.x, this.playerPos.z);
+
+    if (!this.playerGrounded || this.playerVelY > 0) {
+      this.playerVelY -= 20.5 * dt;
+      this.playerJumpY += this.playerVelY * dt;
+      if (this.playerJumpY <= 0) {
+        this.playerJumpY = 0;
+        this.playerVelY = 0;
+        this.playerGrounded = true;
+      }
+    }
+
+    const targetEyeOffset = this.crouching ? 1.02 : 1.66;
+    this.eyeOffset = THREE.MathUtils.damp(this.eyeOffset, targetEyeOffset, 12, dt);
+    const targetEyeY = floorY + this.eyeOffset + this.playerJumpY;
+    this.playerPos.y = THREE.MathUtils.damp(this.playerPos.y, targetEyeY, 18, dt);
+
+    const bobY =
+      moving && this.desertLoaded && this.playerGrounded
+        ? Math.sin(this.walkBob) * (this.crouching ? 0.014 : 0.024)
+        : Math.sin(this.totalTime * 1.4) * 0.006;
+    this.camera.position.set(this.playerPos.x, this.playerPos.y + bobY, this.playerPos.z);
+    this.camera.rotation.set(this.playerPitch, this.playerYaw, 0);
   }
 
   skipToAct1() {
@@ -1544,6 +2399,10 @@ export class SandAndSignalEngine {
     this.flashExposure = 0;
     this.walkBob = 0;
     this.stepTimer = 0.08;
+    if (this.desertMapRoot) this.desertMapRoot.visible = false;
+    if (this.bankMapRoot) this.bankMapRoot.visible = false;
+    if (this.bankLightsGroup) this.bankLightsGroup.visible = false;
+    this.ghostMode = false;
     if (this.rifleVm) this.rifleVm.group.visible = false;
     if (this.rifleLight) this.rifleLight.intensity = 0;
     if (this.deskProps) this.deskProps.group.visible = false;
@@ -2429,8 +3288,12 @@ export class SandAndSignalEngine {
         // ignore pointer lock restrictions
       }
     }
+    if (this.desertMapRoot) this.desertMapRoot.visible = false;
+    if (this.bankMapRoot) this.bankMapRoot.visible = false;
+    if (this.bankLightsGroup) this.bankLightsGroup.visible = false;
     if (this.fesMapRoot) this.fesMapRoot.visible = false;
     if (this.bike) this.bike.group.visible = false;
+    this.ghostMode = false;
     this.onMotorcycle = false;
     this.nearMotorcycle = false;
     this.bikeSpeed = 0;
@@ -2548,6 +3411,22 @@ export class SandAndSignalEngine {
       } else if (code === 'KeyM') {
         this.toggleMute();
       }
+    } else if (this.phase === 'explore_prologue' || this.phase === 'explore_bank') {
+      if (code === 'KeyK') {
+        e.preventDefault();
+        this.toggleGhostMode();
+      } else if (code === 'KeyC' && !this.ghostMode) {
+        this.crouching = !this.crouching;
+      } else if (code === 'Space') {
+        e.preventDefault();
+        if (!this.ghostMode && this.playerGrounded) {
+          this.playerVelY = 7.2;
+          this.playerGrounded = false;
+          this.crouching = false;
+        }
+      } else if (code === 'KeyM') {
+        this.toggleMute();
+      }
     } else if (this.phase === 'act1_fes') {
       if (code === 'KeyF') {
         e.preventDefault();
@@ -2585,7 +3464,13 @@ export class SandAndSignalEngine {
   };
 
   private onContextMenu = (e: MouseEvent) => {
-    if (this.phase === 'command_room' || this.phase === 'berm_combat' || this.phase === 'act1_fes') {
+    if (
+      this.phase === 'command_room' ||
+      this.phase === 'berm_combat' ||
+      this.phase === 'explore_prologue' ||
+      this.phase === 'explore_bank' ||
+      this.phase === 'act1_fes'
+    ) {
       e.preventDefault();
     }
   };
@@ -2601,7 +3486,13 @@ export class SandAndSignalEngine {
     this.pointerViewport.x = (this.pointerNdc.x + 1) * 0.5;
     this.pointerViewport.y = (1 - this.pointerNdc.y) * 0.5;
 
-    if (this.phase === 'command_room' || this.phase === 'berm_combat' || this.phase === 'act1_fes') {
+    if (
+      this.phase === 'command_room' ||
+      this.phase === 'berm_combat' ||
+      this.phase === 'explore_prologue' ||
+      this.phase === 'explore_bank' ||
+      this.phase === 'act1_fes'
+    ) {
       if (this.pointerLocked) {
         const sens = this.adsHeld || this.adsToggle ? 0.0016 : 0.0024;
         this.playerYaw -= e.movementX * sens;
@@ -2652,7 +3543,12 @@ export class SandAndSignalEngine {
           this.fireRifleShot();
         }
       }
-    } else if (this.phase === 'act1_fes' && e.button === 0) {
+    } else if (
+      (this.phase === 'act1_fes' ||
+        this.phase === 'explore_prologue' ||
+        this.phase === 'explore_bank') &&
+      e.button === 0
+    ) {
       if (!this.pointerLocked) {
         this.requestPointerLock();
         this.draggingLook = true;
@@ -2768,8 +3664,18 @@ export class SandAndSignalEngine {
       }
     }
 
-    if (this.phase === 'act1_fes') {
-      this.updateFesPlayer(dt);
+    if (
+      this.phase === 'act1_fes' ||
+      this.phase === 'explore_prologue' ||
+      this.phase === 'explore_bank'
+    ) {
+      if (this.phase === 'act1_fes') {
+        this.updateFesPlayer(dt);
+      } else if (this.phase === 'explore_bank') {
+        this.updateExploreBank(dt);
+      } else {
+        this.updateExplorePrologue(dt);
+      }
       this.sound.updateAmbience(false, 0, false, false, dt);
 
       if (this.composer && this.opticsPass) {
@@ -4570,6 +5476,12 @@ export class SandAndSignalEngine {
       onMotorcycle: this.onMotorcycle,
       nearMotorcycle: this.nearMotorcycle,
       bikeSpeedKmh: Math.round(Math.abs(this.bikeSpeed) * 3.6),
+      exploreLoading: this.desertLoading,
+      exploreError: this.desertError,
+      ghostMode: this.ghostMode,
+      bankLoading: this.bankLoading,
+      bankError: this.bankError,
+      bankFloorLabel: this.bankFloorLabel,
     });
   }
 
@@ -4590,6 +5502,30 @@ export class SandAndSignalEngine {
 
     if (this.customMapRoot) {
       this.customMapRoot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
+    }
+    if (this.desertMapRoot) {
+      this.desertMapRoot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
+    }
+    if (this.bankMapRoot) {
+      this.bankMapRoot.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.geometry?.dispose();
           if (Array.isArray(obj.material)) {

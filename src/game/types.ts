@@ -9,6 +9,8 @@ export type GamePhase =
   | 'berm_combat'
   | 'prologue_cleared'
   | 'player_dead'
+  | 'explore_prologue'
+  | 'explore_bank'
   | 'act1_fes';
 
 export interface TargetProjection {
@@ -101,6 +103,14 @@ export interface HudSnapshot {
   onMotorcycle: boolean;
   nearMotorcycle: boolean;
   bikeSpeedKmh: number;
+  // Explore Prologue (desert_map.glb preview with ghost mode)
+  exploreLoading: boolean;
+  exploreError: string | null;
+  ghostMode: boolean;
+  // Explore Bank (moorish_bank.glb multi-floor greybox with ghost mode)
+  bankLoading: boolean;
+  bankError: string | null;
+  bankFloorLabel: string;
 }
 
 export const INTRO_CARDS = {
@@ -189,4 +199,10 @@ export const INITIAL_HUD_SNAPSHOT: HudSnapshot = {
   onMotorcycle: false,
   nearMotorcycle: false,
   bikeSpeedKmh: 0,
+  exploreLoading: false,
+  exploreError: null,
+  ghostMode: false,
+  bankLoading: false,
+  bankError: null,
+  bankFloorLabel: 'GF · LOBBY & TELLERS',
 };

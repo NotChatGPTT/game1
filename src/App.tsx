@@ -118,6 +118,20 @@ export default function App() {
                   </div>
                   <button
                     type="button"
+                    onClick={() => engineRef.current?.explorePrologue()}
+                    className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                  >
+                    Explore Prologue
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.exploreBank()}
+                    className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                  >
+                    Explore Bank
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => engineRef.current?.skipToAct1()}
                     className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
                   >
@@ -139,6 +153,20 @@ export default function App() {
                     className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
                   >
                     Skip to Drone Feed
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.explorePrologue()}
+                    className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                  >
+                    Explore Prologue
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.exploreBank()}
+                    className="cursor-pointer whitespace-nowrap border-b border-white/40 pb-1 text-sm font-medium text-[#d8d9db] transition-colors hover:border-white hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                  >
+                    Explore Bank
                   </button>
                   <button
                     type="button"
@@ -930,6 +958,178 @@ export default function App() {
                   : hud.pointerLocked
                     ? 'WASD move · Shift sprint · Space jump · C crouch · F ride bike · T top view'
                     : 'Click to look · WASD move · Shift sprint · F ride bike · T top view'}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Explore Prologue — desert_map.glb preview with normal movement & ghost mode */}
+      {hud.phase === 'explore_prologue' && (
+        <div
+          className="pointer-events-none absolute inset-0 font-mono text-[#ecebe6]"
+          style={{ textShadow: '0 1px 2px rgba(0,0,0,0.9)' }}
+        >
+          <div className="flex items-start justify-between px-5 pt-4 md:px-7 md:pt-5">
+            <div className="space-y-0.5">
+              <div className="text-[10px] tracking-[0.16em] text-[#c4c6c8]">
+                EXPLORE PROLOGUE · DESERT MAP
+              </div>
+              <div className="font-sans text-sm font-medium text-[#ecebe6]">
+                {hud.ghostMode ? 'Ghost Mode (Free Fly)' : 'Walk Mode'}
+              </div>
+            </div>
+
+            <div className="pointer-events-auto flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleGhostMode()}
+                className={`min-h-[34px] cursor-pointer whitespace-nowrap border px-3.5 text-[11px] tracking-[0.1em] transition-colors ${
+                  hud.ghostMode
+                    ? 'border-white bg-white font-semibold text-[#0b0c0d]'
+                    : 'border-white/20 bg-[#0b0c0d]/70 text-[#e0e1e2] hover:border-white/60 hover:text-white'
+                }`}
+              >
+                {hud.ghostMode ? 'GHOST ON (K)' : 'GHOST (K)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleMute()}
+                aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
+                className="flex min-h-[34px] min-w-[34px] cursor-pointer items-center justify-center border border-white/20 bg-[#0b0c0d]/70 text-white/85 transition-colors hover:border-white/50 hover:text-white"
+              >
+                {hud.muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.returnToTitle()}
+                className="min-h-[34px] cursor-pointer whitespace-nowrap border border-white/20 bg-[#0b0c0d]/70 px-3.5 text-[11px] tracking-[0.1em] text-[#e0e1e2] transition-colors hover:border-white/60 hover:text-white"
+              >
+                TITLE
+              </button>
+            </div>
+          </div>
+
+          {hud.exploreLoading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/75">
+              <div className="border border-white/20 bg-[#0b0c0d]/92 px-6 py-3 text-xs tracking-[0.16em] text-[#e7e6e1]">
+                LOADING DESERT_MAP.GLB...
+              </div>
+            </div>
+          )}
+
+          {hud.exploreError && !hud.exploreLoading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/75 px-4">
+              <div className="pointer-events-auto max-w-md border border-red-400/40 bg-[#1a0d0d]/95 p-5 text-sm text-red-200">
+                <div>{hud.exploreError}</div>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.returnToTitle()}
+                  className="mt-4 cursor-pointer border border-white/30 px-4 py-1.5 text-xs text-white hover:border-white"
+                >
+                  Back to Title
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!hud.exploreLoading && !hud.exploreError && (
+            <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+              <div className="h-1 w-1 rounded-full bg-white/70" />
+            </div>
+          )}
+
+          <div className="absolute inset-x-0 bottom-4 flex justify-end px-5 md:px-7">
+            <div className="bg-[#0b0c0d]/72 px-4 py-1.5 text-[10px] tracking-[0.1em] text-[#d0d2d4]">
+              {hud.ghostMode
+                ? 'WASD fly · Space up · C down · Shift fast · K walk mode'
+                : hud.pointerLocked
+                  ? 'WASD move · Shift sprint · Space jump · C crouch · K ghost mode'
+                  : 'Click to look · WASD move · Shift sprint · Space jump · C crouch · K ghost mode'}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Explore Bank — Moorish Bank multi-floor greybox (B2 / B1 / GF / F1 / Roof) */}
+      {hud.phase === 'explore_bank' && (
+        <div
+          className="pointer-events-none absolute inset-0 font-mono text-[#ecebe6]"
+          style={{ textShadow: '0 1px 2px rgba(0,0,0,0.9)' }}
+        >
+          <div className="flex items-start justify-between px-5 pt-4 md:px-7 md:pt-5">
+            <div className="space-y-0.5">
+              <div className="text-[10px] tracking-[0.16em] text-[#c4c6c8]">
+                MOORISH BANK · {hud.ghostMode ? 'GHOST FLY' : 'WALK MODE'}
+              </div>
+              <div className="font-sans text-sm font-medium text-[#ecebe6]">
+                {hud.bankFloorLabel}
+              </div>
+            </div>
+
+            <div className="pointer-events-auto flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleGhostMode()}
+                className={`min-h-[34px] cursor-pointer whitespace-nowrap border px-3.5 text-[11px] tracking-[0.1em] transition-colors ${
+                  hud.ghostMode
+                    ? 'border-white bg-white font-semibold text-[#0b0c0d]'
+                    : 'border-white/20 bg-[#0b0c0d]/70 text-[#e0e1e2] hover:border-white/60 hover:text-white'
+                }`}
+              >
+                {hud.ghostMode ? 'GHOST ON (K)' : 'GHOST (K)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleMute()}
+                aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
+                className="flex min-h-[34px] min-w-[34px] cursor-pointer items-center justify-center border border-white/20 bg-[#0b0c0d]/70 text-white/85 transition-colors hover:border-white/50 hover:text-white"
+              >
+                {hud.muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.returnToTitle()}
+                className="min-h-[34px] cursor-pointer whitespace-nowrap border border-white/20 bg-[#0b0c0d]/70 px-3.5 text-[11px] tracking-[0.1em] text-[#e0e1e2] transition-colors hover:border-white/60 hover:text-white"
+              >
+                TITLE
+              </button>
+            </div>
+          </div>
+
+          {hud.bankLoading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/75">
+              <div className="border border-white/20 bg-[#0b0c0d]/92 px-6 py-3 text-xs tracking-[0.16em] text-[#e7e6e1]">
+                LOADING MOORISH BANK...
+              </div>
+            </div>
+          )}
+
+          {hud.bankError && !hud.bankLoading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/75 px-4">
+              <div className="pointer-events-auto max-w-md border border-red-400/40 bg-[#1a0d0d]/95 p-5 text-sm text-red-200">
+                <div>{hud.bankError}</div>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.returnToTitle()}
+                  className="mt-4 cursor-pointer border border-white/30 px-4 py-1.5 text-xs text-white hover:border-white"
+                >
+                  Back to Title
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!hud.bankLoading && !hud.bankError && (
+            <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+              <div className="h-1 w-1 rounded-full bg-white/70" />
+            </div>
+          )}
+
+          <div className="absolute inset-x-0 bottom-4 flex justify-end px-5 md:px-7">
+            <div className="bg-[#0b0c0d]/72 px-4 py-1.5 text-[10px] tracking-[0.1em] text-[#d0d2d4]">
+              {hud.ghostMode
+                ? 'WASD fly · Space up · C down · Shift fast · K walk mode'
+                : hud.pointerLocked
+                  ? 'WASD move · Shift sprint · Space jump · C crouch · K ghost mode'
+                  : 'Click to look · WASD move · Shift sprint · Space jump · C crouch · K ghost mode'}
             </div>
           </div>
         </div>
